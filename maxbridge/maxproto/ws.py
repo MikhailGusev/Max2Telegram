@@ -21,7 +21,7 @@ import os
 import random
 import uuid
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterator
 
 import websockets
 from websockets.asyncio.client import ClientConnection
@@ -33,6 +33,8 @@ log = logging.getLogger("maxbridge.maxproto")
 WS_URL = "wss://ws-api.oneme.ru/websocket"
 WEB_ORIGIN = "https://web.max.ru"
 RPC_VERSION = 11
+#: seq запроса циклится в 1..SEQ_LIMIT-1 (сервер не принимает seq > 32767)
+SEQ_LIMIT = 30000
 #: версия веб-клиента в HELLO. С устаревшей (26.2.2) сервер урезал голосовые до
 #: UNSUPPORTED без ссылки; 26.10.1 — как у живого web.max.ru. В .env можно
 #: переопределить (MAX_APP_VERSION) без правки кода.
@@ -66,7 +68,7 @@ class MaxWSClient:
         self.keepalive_interval = keepalive_interval
 
         self._conn: ClientConnection | None = None
-        self._seq = itertools.count(1)
+        self._seq = self._new_seq()
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._handlers: list[PacketHandler] = []
         self._recv_task: asyncio.Task[None] | None = None
@@ -129,9 +131,22 @@ class MaxWSClient:
         """Регистрирует обработчик серверных событий (opcode 128 и прочие)."""
         self._handlers.append(handler)
 
+    @staticmethod
+    def _new_seq() -> Iterator[int]:
+        """Счётчик seq запросов: 1..SEQ_LIMIT-1 по кругу.
+
+        MAX принимает seq только в пределах знакового int16 (<= 32767). Раньше
+        счётчик рос бесконечно: keepalive раз в 30 с набирал 32767 за ~11 суток,
+        после чего сервер закрывал соединение сразу после HELLO — на каждой
+        попытке, пока процесс не перезапустят (так бот лёг 2.11.2026).
+        """
+        return itertools.cycle(range(1, SEQ_LIMIT))
+
     async def connect(self) -> None:
         if self._conn is not None:
             return
+        self._seq = self._new_seq()  # новое соединение — счёт с единицы
+        self._logged_in = False
         log.info("подключаюсь к %s", WS_URL)
         self._conn = await websockets.connect(
             WS_URL,
@@ -195,6 +210,7 @@ class MaxWSClient:
             log.warning("соединение с MAX закрыто")
         finally:
             self._conn = None
+            self._logged_in = False
             for future in self._pending.values():
                 if not future.done():
                     future.set_exception(MaxProtocolError("соединение закрыто"))

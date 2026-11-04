@@ -442,8 +442,8 @@ class UserbotTransport(MaxTransport):
                 if not reconnected:
                     break  # связь так и не встала — повторять нет смысла
         raise MaxProtocolError(
-            "MAX недоступен: соединение не восстановилось (возможен бан по IP "
-            "или сетевой сбой)"
+            "MAX недоступен: соединение не восстановилось (сетевой сбой, "
+            "сбой на стороне MAX или бан IP/устройства)"
         )
 
     async def send(self, chat_id: int, text: str, *, reply_to: str = "") -> str:
