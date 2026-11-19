@@ -15,6 +15,7 @@ from .core.ai import AiAssistant
 from .core.digest import digest_scheduler
 from .core.escalation import Escalator
 from .core.followup import followup_watcher
+from .core.protocol_watch import protocol_watcher
 from .core.licensing import load_license
 from .core.transcribe import Transcriber
 from .logging_setup import setup_logging
@@ -159,6 +160,13 @@ class Application:
         self._tasks = {asyncio.create_task(self.telegram.run(), name="telegram")}
         for account in self.accounts:
             self._tasks.update(self._account_tasks(account))
+        first = next(iter(self.accounts), None)
+        if first is not None:
+            async def notify_owner(text: str) -> None:
+                await self.telegram.notify(first, text, parse_mode="HTML")
+
+            # раз в сутки сверяемся с web.max.ru: не сменил ли MAX протокол
+            self._tasks.add(asyncio.create_task(protocol_watcher(notify_owner), name="protocol-watch"))
 
         try:
             await self._supervise()

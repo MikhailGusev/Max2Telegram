@@ -1663,8 +1663,18 @@ class TelegramBridge:
         """Личное сообщение владельцу аккаунта (сводки, радар незакрытых)."""
         try:
             await self.bot.send_message(account.owner_id, text, **kwargs)
+            return
+        except Exception as exc:  # noqa: BLE001
+            # частый случай: владелец не нажал /start, и в личку бот писать не
+            # может — тогда кладём уведомление в группу с темами (General)
+            log.warning("не смог написать владельцу аккаунта «%s»: %s", account.name, exc)
+        forum = getattr(account, "forum_chat_id", None)
+        if not forum:
+            return
+        try:
+            await self.bot.send_message(forum, text, **kwargs)
         except Exception:  # noqa: BLE001
-            log.exception("не смог написать владельцу аккаунта «%s»", account.name)
+            log.exception("не смог написать и в группу аккаунта «%s»", account.name)
 
     async def close(self) -> None:
         await self.bot.session.close()
