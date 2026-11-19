@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import random
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterator
@@ -26,19 +27,21 @@ from typing import Any, Awaitable, Callable, Iterator
 import websockets
 from websockets.asyncio.client import ClientConnection
 
+from .codec import CodecError, decode_packet, encode_packet
 from .opcodes import Op
 
 log = logging.getLogger("maxbridge.maxproto")
 
-WS_URL = "wss://ws-api.oneme.ru/websocket"
+#: с ноября 2026 веб-клиент ходит сюда и говорит бинарными кадрами (codec.py);
+#: старый ws-api.oneme.ru с JSON перестал отвечать 19.11.2026
+WS_URL = "wss://api.oneme.ru/websocket"
 WEB_ORIGIN = "https://web.max.ru"
-RPC_VERSION = 11
 #: seq запроса циклится в 1..SEQ_LIMIT-1 (сервер не принимает seq > 32767)
 SEQ_LIMIT = 30000
 #: версия веб-клиента в HELLO. С устаревшей (26.2.2) сервер урезал голосовые до
 #: UNSUPPORTED без ссылки; 26.10.1 — как у живого web.max.ru. В .env можно
-#: переопределить (MAX_APP_VERSION) без правки кода.
-APP_VERSION = "26.10.1"
+#: переопределить (MAX_APP_VERSION) без правки кода. 26.11.9 — web.max.ru на 19.11.2026.
+APP_VERSION = "26.11.9"
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/141.0.0.0 Safari/537.36"
@@ -69,6 +72,7 @@ class MaxWSClient:
 
         self._conn: ClientConnection | None = None
         self._seq = self._new_seq()
+        self._client_session_id = int(time.time() * 1000)
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._handlers: list[PacketHandler] = []
         self._recv_task: asyncio.Task[None] | None = None
@@ -146,6 +150,7 @@ class MaxWSClient:
         if self._conn is not None:
             return
         self._seq = self._new_seq()  # новое соединение — счёт с единицы
+        self._client_session_id = int(time.time() * 1000)
         self._logged_in = False
         log.info("подключаюсь к %s", WS_URL)
         self._conn = await websockets.connect(
@@ -177,12 +182,12 @@ class MaxWSClient:
             raise MaxProtocolError("нет соединения с MAX: сначала connect()")
 
         seq = next(self._seq)
-        request = {"ver": RPC_VERSION, "cmd": 0, "seq": seq, "opcode": int(opcode), "payload": payload}
+        frame = encode_packet(0, seq, int(opcode), payload)
         future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._pending[seq] = future
 
         try:
-            await self._conn.send(json.dumps(request, ensure_ascii=False))
+            await self._conn.send(frame)
             response = await asyncio.wait_for(future, timeout=self.request_timeout)
         except asyncio.TimeoutError as exc:
             raise MaxProtocolError(f"таймаут ответа на opcode {opcode}") from exc
@@ -199,9 +204,12 @@ class MaxWSClient:
         try:
             async for raw in self._conn:
                 try:
-                    packet = json.loads(raw)
-                except json.JSONDecodeError:
-                    log.warning("не смог разобрать пакет от MAX")
+                    if isinstance(raw, (bytes, bytearray, memoryview)):
+                        packet = decode_packet(bytes(raw))
+                    else:  # старый текстовый протокол — на всякий случай
+                        packet = json.loads(raw)
+                except (CodecError, json.JSONDecodeError, ValueError) as exc:
+                    log.warning("не смог разобрать пакет от MAX: %s", exc)
                     continue
                 await self._dispatch(packet)
         except asyncio.CancelledError:
@@ -290,16 +298,19 @@ class MaxWSClient:
             {
                 "userAgent": {
                     "deviceType": "WEB",
+                    "pushDeviceType": "WEBPUSH",
                     "locale": "ru",
                     "deviceLocale": "ru",
                     "osVersion": "Linux",
                     "deviceName": "MaxBridge",
                     "headerUserAgent": USER_AGENT,
+                    "isPwa": False,
                     "appVersion": app_version,
                     "screen": "1080x1920 1.0x",
                     "timezone": "Europe/Moscow",
                 },
                 "deviceId": self._device_id,
+                "clientSessionId": self._client_session_id,
             },
         )
 
