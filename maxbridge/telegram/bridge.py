@@ -44,7 +44,7 @@ from ..core.digest import build_digest
 from ..core.licensing import License
 from ..core.rules import Verdict
 from ..core.transcribe import Transcriber
-from ..models import MaxMessage
+from ..models import INLINE_KINDS, MaxMessage
 
 log = logging.getLogger("maxbridge.telegram")
 
@@ -159,7 +159,12 @@ class TelegramBridge:
         text = self._render(message, verdict, flat=not forum)
         keyboard = self._keyboard(account, message, verdict)
 
-        if message.attachments and account.transport.supports_media:
+        if (
+            message.attachments
+            and account.transport.supports_media
+            # звонок, контакт, геопозиция — не файлы: качать нечего, сразу текстом
+            and message.attachments[0].kind not in INLINE_KINDS
+        ):
             # подпись к файлу — без строки «📎 имя» (она уже на карточке файла)
             caption = self._render(message, verdict, flat=not forum, with_attachments=False)
             sent_id = await self._deliver_media(
@@ -612,6 +617,14 @@ class TelegramBridge:
                     parts.append(_voice_label(attachment.raw.get("duration")))
                     continue
                 label = attachment.name or attachment.kind
+                if attachment.kind in INLINE_KINDS:
+                    # у карточек своя иконка в name, скрепка лишняя
+                    parts.append(
+                        f'<a href="{html.escape(attachment.url)}">{html.escape(label)}</a>'
+                        if attachment.url
+                        else html.escape(label)
+                    )
+                    continue
                 if attachment.url:
                     parts.append(
                         f'📎 <a href="{html.escape(attachment.url)}">{html.escape(label)}</a>'

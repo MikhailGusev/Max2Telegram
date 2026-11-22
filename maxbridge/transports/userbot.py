@@ -30,6 +30,9 @@ ATTACH_KINDS = {
     "STICKER": "sticker",
     "SHARE": "link",
     "CONTROL": "system",
+    "CALL": "call",
+    "CONTACT": "contact",
+    "LOCATION": "location",
 }
 
 
@@ -388,7 +391,8 @@ class UserbotTransport(MaxTransport):
                 text_val = str(fwd.get("text") or "")
             fwd_chat, fwd_msg = link.get("chatId"), fwd.get("id")
 
-        attachments = _parse_attaches(attaches_raw)
+        outgoing = bool(sender_id and sender_id == self.client.me_id)
+        attachments = _parse_attaches(attaches_raw, outgoing=outgoing)
         # для скачивания пересланного файла нужны координаты оригинала
         if fwd_chat is not None and fwd_msg is not None:
             for att in attachments:
@@ -404,7 +408,7 @@ class UserbotTransport(MaxTransport):
             chat_title=self.chat_title(chat_id),
             chat_kind=self._kinds.get(chat_id, "dialog"),
             ts=int(raw.get("time") or 0) or int(time.time() * 1000),
-            outgoing=bool(sender_id and sender_id == self.client.me_id),
+            outgoing=outgoing,
             reply_to=str((link.get("messageId") if isinstance(link, dict) else "") or ""),
             attachments=attachments,
             raw=raw,
@@ -607,7 +611,58 @@ def _default_name(kind: str) -> str:
     }.get(kind, "file.bin")
 
 
-def _parse_attaches(attaches: list[Any]) -> list[Attachment]:
+def _fmt_duration(ms: Any) -> str:
+    try:
+        sec = int(ms) // 1000
+    except (TypeError, ValueError):
+        return ""
+    if sec <= 0:
+        return ""
+    h, rest = divmod(sec, 3600)
+    m, s = divmod(rest, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def _call_label(item: dict[str, Any], outgoing: bool) -> str:
+    """Подпись звонка — как в веб-клиенте MAX (hangupType + направление)."""
+    video = str(item.get("callType") or "").upper() == "VIDEO"
+    what = "видеозвонок" if video else "звонок"
+    hangup = str(item.get("hangupType") or "HUNGUP").upper()
+    if hangup == "HUNGUP":
+        label = f"{'Исходящий' if outgoing else 'Входящий'} {what}"
+        duration = _fmt_duration(item.get("duration"))
+        if duration:
+            label += f" · {duration}"
+    elif hangup == "MISSED":
+        label = f"Исходящий {what} · без ответа" if outgoing else f"Пропущенный {what}"
+    else:  # REJECTED / CANCELED
+        label = f"Отменённый {what}" if outgoing else f"Пропущенный {what}"
+    return label
+
+
+def _vcf_field(vcf: str, key: str) -> str:
+    for line in vcf.splitlines():
+        head, _, value = line.partition(":")
+        if head.split(";")[0].strip().upper() == key and value.strip():
+            return value.strip()
+    return ""
+
+
+def _contact_label(item: dict[str, Any]) -> tuple[str, str]:
+    """(имя, телефон) контакта: из полей, а если их нет — из vCard."""
+    vcf = str(item.get("vcfBody") or "")
+    name = str(item.get("name") or "").strip() or " ".join(
+        part for part in (str(item.get("firstName") or "").strip(), str(item.get("lastName") or "").strip()) if part
+    )
+    if not name and vcf:
+        name = _vcf_field(vcf, "FN") or _vcf_field(vcf, "N").replace(";", " ").strip()
+    phone = str(item.get("phone") or "").strip() or (_vcf_field(vcf, "TEL") if vcf else "")
+    if phone and phone[0].isdigit() and len(phone) >= 10:
+        phone = "+" + phone
+    return name or "контакт", phone
+
+
+def _parse_attaches(attaches: list[Any], *, outgoing: bool = False) -> list[Attachment]:
     result: list[Attachment] = []
     for item in attaches:
         if not isinstance(item, dict):
@@ -625,12 +680,16 @@ def _parse_attaches(attaches: list[Any]) -> list[Attachment]:
                 kind = "file"
             else:
                 kind = raw_kind.lower() or "unknown"
-        result.append(
-            Attachment(
-                kind=kind,
-                url=str(item.get("url") or item.get("baseUrl") or ""),
-                name=str(item.get("name") or item.get("fileName") or ""),
-                raw=item,
-            )
-        )
+        url = str(item.get("url") or item.get("baseUrl") or "")
+        name = str(item.get("name") or item.get("fileName") or "")
+        if kind == "call":
+            name, url = "📞 " + _call_label(item, outgoing), str(item.get("joinLink") or "")
+        elif kind == "contact":
+            contact, phone = _contact_label(item)
+            name, url = f"👤 {contact}" + (f", {phone}" if phone else ""), ""
+        elif kind == "location":
+            lat, lon = item.get("latitude"), item.get("longitude")
+            name = "📍 Геопозиция"
+            url = f"https://yandex.ru/maps/?pt={lon},{lat}&z=16&l=map" if lat is not None and lon is not None else ""
+        result.append(Attachment(kind=kind, url=url, name=name, raw=item))
     return result

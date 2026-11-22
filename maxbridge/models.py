@@ -9,9 +9,13 @@ from typing import Any, Literal
 Priority = Literal["urgent", "normal", "low"]
 
 
+#: вложения-«карточки»: файла нет (звонок, контакт, геопозиция) — показываем текстом
+INLINE_KINDS = frozenset({"call", "contact", "location"})
+
+
 @dataclass(slots=True)
 class Attachment:
-    kind: str  # photo | video | audio | file | sticker | voice | unknown
+    kind: str  # photo | video | audio | file | sticker | voice | call | contact | location | unknown
     url: str = ""
     name: str = ""
     raw: dict[str, Any] = field(default_factory=dict)
