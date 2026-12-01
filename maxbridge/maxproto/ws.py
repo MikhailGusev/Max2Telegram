@@ -176,6 +176,27 @@ class MaxWSClient:
             await self._http.close()
             self._http = None
 
+    async def _drop_connection(self) -> None:
+        """Закрывает текущий сокет, чтобы следующая попытка начала с чистого листа.
+
+        Без этого после ошибки на LOGIN (например, service.unavailable) сокет
+        оставался открытым, следующая попытка слала второй HELLO в уже
+        «поздоровавшуюся» сессию, и MAX бесконечно отвечал session.invalid.state
+        (бот лежал 1.12.2026 больше 4 часов).
+        """
+        conn = self._conn
+        for task in (self._keepalive_task, self._recv_task):
+            if task and not task.done():
+                task.cancel()
+        self._keepalive_task = self._recv_task = None
+        self._conn = None
+        self._logged_in = False
+        if conn is not None:
+            try:
+                await asyncio.wait_for(conn.close(), timeout=5)
+            except Exception:  # noqa: BLE001 - сокет и так мёртв, нам не важно
+                pass
+
     async def invoke(self, opcode: int, payload: dict[str, Any]) -> dict[str, Any]:
         """Отправляет запрос и ждёт ответ с тем же seq."""
         if self._conn is None:
@@ -478,6 +499,8 @@ class MaxWSClient:
                 log.warning("соединение с MAX потеряно: %s", exc)
             if self._closing:
                 break
+            # каждая новая попытка — новый сокет и новый HELLO
+            await self._drop_connection()
             attempt += 1
             delay = self._backoff_delay(attempt) + random.uniform(0, 3)
             offline = asyncio.get_running_loop().time() - last_ok

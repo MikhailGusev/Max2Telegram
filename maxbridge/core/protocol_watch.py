@@ -94,6 +94,22 @@ def compare(info: WebClientInfo) -> list[str]:
     return problems
 
 
+def adopt_version(info: WebClientInfo) -> str:
+    """Если у MAX сменилась только версия клиента — представляемся новой.
+
+    Адрес и формат кадра те же, значит протокол совместим, а со старой версией
+    сервер со временем начинает урезать функции. Новая версия применяется со
+    следующего HELLO (переподключения). Возвращает принятую версию или "".
+    """
+    ours = os.getenv("MAX_APP_VERSION", "").strip() or ws.APP_VERSION
+    same_protocol = info.ws_url == ws.WS_URL and info.frame_version in (None, codec.FRAME_VERSION)
+    if info.app_version and info.app_version != ours and same_protocol:
+        os.environ["MAX_APP_VERSION"] = info.app_version
+        log.info("MAX обновил веб-клиент %s -> %s: представляемся новой версией", ours, info.app_version)
+        return info.app_version
+    return ""
+
+
 async def protocol_watcher(notify: Callable[[str], Awaitable[None]]) -> None:
     """Фоновая задача: сверка через 2 минуты после старта, дальше раз в сутки."""
     await asyncio.sleep(FIRST_CHECK_DELAY)
@@ -103,6 +119,7 @@ async def protocol_watcher(notify: Callable[[str], Awaitable[None]]) -> None:
         try:
             async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": _UA}) as session:
                 info = await fetch_web_client(session)
+            adopt_version(info)
             problems = compare(info)
             if problems:
                 log.warning("веб-клиент MAX отличается от моста: %s", "; ".join(problems))

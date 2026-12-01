@@ -27,3 +27,12 @@ def test_compare_changed(monkeypatch):
 
 def test_compare_missing_url():
     assert pw.compare(pw.WebClientInfo()) != []
+
+
+def test_adopt_version_only_when_protocol_same(monkeypatch):
+    monkeypatch.setenv("MAX_APP_VERSION", "26.11.9")
+    assert pw.adopt_version(pw.WebClientInfo(ws.WS_URL, "26.11.12", codec.FRAME_VERSION)) == "26.11.12"
+    assert pw.compare(pw.WebClientInfo(ws.WS_URL, "26.11.12", codec.FRAME_VERSION)) == []
+    # сменился адрес — версию сами не трогаем, зовём человека
+    monkeypatch.setenv("MAX_APP_VERSION", "26.11.9")
+    assert pw.adopt_version(pw.WebClientInfo("wss://new/websocket", "26.12.1", codec.FRAME_VERSION)) == ""
