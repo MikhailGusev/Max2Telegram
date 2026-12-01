@@ -249,6 +249,36 @@ class UserbotTransport(MaxTransport):
                 # следующем сообщении (иначе поток фоновых таймаутов)
                 self._unresolvable.add(user_id)
 
+    def _peer_from_dialog_id(self, chat_id: int) -> int:
+        """Собеседник личного диалога по id чата.
+
+        У MAX id личного диалога = мой_id XOR id_собеседника (проверено на
+        живых диалогах), так что собеседника можно вычислить даже для чата,
+        которого нет в синхронизации и из которого ещё не было входящих.
+        """
+        me = self.client.me_id
+        if not me or chat_id <= 0:
+            return 0
+        peer = chat_id ^ me
+        return peer if 0 < peer != me else 0
+
+    async def resolve_title(self, chat_id: int, kind: str = "dialog") -> str:
+        """Название чата; для личного диалога без имени — спрашиваем имя у MAX."""
+        title = self.chat_title(chat_id)
+        if title or kind != "dialog":
+            return title
+        peer = self._dialog_peer.get(chat_id) or self._peer_from_dialog_id(chat_id)
+        if not peer:
+            return ""
+        self._dialog_peer.setdefault(chat_id, peer)
+        if peer not in self._names:
+            self._unresolvable.discard(peer)  # явный запрос — даём ещё шанс
+            await self._resolve_user(peer)
+        name = self._names.get(peer, "")
+        if not name:
+            log.info("имя собеседника диалога %s (user %s) MAX не отдал", chat_id, peer)
+        return name
+
     def chat_title(self, chat_id: int) -> str:
         title = self._titles.get(chat_id, "")
         if title:

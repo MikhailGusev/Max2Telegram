@@ -80,6 +80,10 @@ class MaxTransport(abc.ABC):
         """Известное имя чата (может быть пустым — тогда роутер возьмёт из БД)."""
         return ""
 
+    async def resolve_title(self, chat_id: int, kind: str = "dialog") -> str:
+        """Имя чата с попыткой спросить его у MAX, если локально неизвестно."""
+        return self.chat_title(chat_id)
+
     def find_chats(self, query: str, limit: int = 10) -> list[tuple[int, str]]:
         """Ищет чаты MAX по подстроке имени — для команды /write.
 

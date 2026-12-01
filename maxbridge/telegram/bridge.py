@@ -476,6 +476,11 @@ class TelegramBridge:
         account.storage.bind_topic(chat_id, created.message_thread_id)
         # пустое имя запоминаем пустым — переименуем, когда узнаем настоящее
         account.storage.set_topic_title(chat_id, title)
+        if not title:
+            # не ждём уборки раз в 6 ч: спросим имя у MAX сразу, в фоне
+            self._spawn(
+                self._name_topic_later(account, chat_id, created.message_thread_id, kind)
+            )
         log.info(
             "аккаунт «%s»: создана тема «%s» для чата MAX %s",
             account.name,
@@ -483,6 +488,16 @@ class TelegramBridge:
             chat_id,
         )
         return created.message_thread_id
+
+    async def _name_topic_later(
+        self, account: Account, chat_id: int, topic_id: int, kind: str
+    ) -> None:
+        try:
+            title = await account.transport.resolve_title(chat_id, kind)
+            if title:
+                await self._maybe_rename_topic(account, chat_id, topic_id, title)
+        except Exception as exc:  # noqa: BLE001 - косметика
+            log.debug("не назвал тему чата %s: %s", chat_id, exc)
 
     # ---------------------------------------------------------- уход за темами
     async def _maybe_rename_topic(
@@ -517,7 +532,13 @@ class TelegramBridge:
         renamed = 0
         for chat in account.storage.topic_chats():
             chat_id = int(chat["max_chat_id"])
-            title = account.transport.chat_title(chat_id) or chat["title"] or ""
+            kind = (chat["kind"] if "kind" in chat.keys() else "") or "dialog"
+            try:
+                title = await account.transport.resolve_title(chat_id, kind)
+            except Exception as exc:  # noqa: BLE001 - имя не критично
+                log.debug("не узнал имя чата %s у MAX: %s", chat_id, exc)
+                title = account.transport.chat_title(chat_id)
+            title = title or chat["title"] or ""
             if await self._maybe_rename_topic(
                 account, chat_id, int(chat["tg_topic_id"]), title, chat
             ):
