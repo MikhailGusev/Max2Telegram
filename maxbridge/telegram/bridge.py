@@ -520,8 +520,11 @@ class TelegramBridge:
                 "аккаунт «%s»: тема чата %s переименована в «%s»", account.name, chat_id, title
             )
         except Exception as exc:  # noqa: BLE001 - косметика, не роняем доставку
-            log.debug("не переименовал тему %s: %s", topic_id, exc)
-        # запоминаем в любом случае, чтобы не долбить Telegram повторно
+            if "not modified" not in str(exc).lower():
+                # НЕ запоминаем: раньше имя записывалось и при сбое, и тема
+                # навсегда оставалась «MAX 123…». Уборка тем повторит попытку.
+                log.warning("не переименовал тему %s в «%s»: %s", topic_id, title, exc)
+                return True
         account.storage.set_topic_title(chat_id, title)
         return True
 

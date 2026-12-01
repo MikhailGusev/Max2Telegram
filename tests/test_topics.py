@@ -185,3 +185,22 @@ async def test_cleanup_disabled_with_zero_days(tmp_path: Path) -> None:
     await bridge._ensure_topic_by(account, 1, "чат", "dialog")
     _age_chat(account.storage, 1, 10)
     assert await bridge.cleanup_topics(account, days=0) == []
+
+
+async def test_failed_rename_is_retried(tmp_path: Path) -> None:
+    """Сбой Telegram при переименовании не должен «запоминать» новое имя."""
+    bridge, account, names = _bridge(tmp_path)
+    await bridge._ensure_topic_by(account, 43, "", "dialog")
+    names[43] = "Никита"
+    calls = []
+
+    async def flaky(**kw):  # noqa: ANN003
+        calls.append(kw)
+        if len(calls) == 1:
+            raise RuntimeError("Request timeout error")
+
+    bridge.bot.edit_forum_topic = flaky
+    await bridge.refresh_topic_names(account)
+    assert account.storage.get_chat(43)["tg_topic_title"] == ""
+    await bridge.refresh_topic_names(account)
+    assert len(calls) == 2 and account.storage.get_chat(43)["tg_topic_title"] == "Никита"
