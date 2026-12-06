@@ -23,7 +23,9 @@ import html
 import logging
 from typing import TYPE_CHECKING, Any
 
+from aiogram import Dispatcher
 from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import Command, CommandStart
 from aiogram.types import Message, ReplyParameters
 
 from ..core.rules import Verdict
@@ -63,7 +65,33 @@ class MirrorMixin:
     """Подмешивается в TelegramBridge. Опирается на его bot/accounts/_guard/…"""
 
     bot: Any
+    mirror_bot: Any  # отдельный «групповой» бот или тот же основной
     accounts: Any
+
+    HELP = (
+        "Я связываю группу Telegram с группой в MAX: всё, что пишут здесь, "
+        "появляется там, и наоборот.\n\n"
+        "Добавь меня в группу <b>администратором</b> и там дай команду:\n"
+        "/mirror_new Название — создать группу в MAX и связать\n"
+        "/mirror Название — связать с существующей группой MAX\n"
+        "/mirror_link — ссылка-приглашение в группу MAX\n"
+        "/unmirror — отвязать\n\n"
+        "Команды принимаю только от владельца моста."
+    )
+
+    def register_mirror(self, dp: Dispatcher, *, with_help: bool = False) -> None:
+        if with_help:
+            dp.message.register(self._cmd_mirror_help, CommandStart())
+            dp.message.register(self._cmd_mirror_help, Command("help"))
+        dp.message.register(self._cmd_mirror_new, Command("mirror_new"))
+        dp.message.register(self._cmd_mirror_link, Command("mirror_link"))
+        dp.message.register(self._cmd_unmirror, Command("unmirror"))
+        dp.message.register(self._cmd_mirror, Command("mirror"))
+        # обычные сообщения связанных групп — раньше тем и лички основного бота
+        dp.message.register(self._on_mirror_message, self.is_mirror_chat)
+
+    async def _cmd_mirror_help(self, message: Message) -> None:
+        await message.answer(self.HELP, parse_mode="HTML")
 
     # ------------------------------------------------------------ поиск связи
     def _mirror_of(self, tg_chat_id: int) -> tuple["Account", int] | None:
@@ -90,8 +118,8 @@ class MirrorMixin:
 
     async def _bot_sees_everything(self, chat_id: int) -> bool:
         try:
-            me = await self.bot.get_me()
-            member = await self.bot.get_chat_member(chat_id, me.id)
+            me = await self.mirror_bot.get_me()
+            member = await self.mirror_bot.get_chat_member(chat_id, me.id)
         except Exception:  # noqa: BLE001
             return True  # не знаем — не пугаем зря
         return member.status in ("administrator", "creator") or bool(me.can_read_all_group_messages)
@@ -255,8 +283,8 @@ class MirrorMixin:
         else:
             file_id = message.document.file_id
             filename, kind = message.document.file_name or "file.bin", "file"
-        info = await self.bot.get_file(file_id)
-        buffer = await self.bot.download_file(info.file_path)
+        info = await self.mirror_bot.get_file(file_id)
+        buffer = await self.mirror_bot.download_file(info.file_path)
         return buffer.read(), filename, kind
 
     # ------------------------------------------------------------- MAX -> TG
@@ -279,11 +307,12 @@ class MirrorMixin:
             and message.attachments[0].kind not in INLINE_KINDS
         ):
             sent_id = await self._deliver_media(
-                account, message, tg_chat_id, None, compose(False), None, reply=reply
+                account, message, tg_chat_id, None, compose(False), None, reply=reply,
+                bot=self.mirror_bot,
             )
             if sent_id is not None:
                 return sent_id
-        sent = await self.bot.send_message(
+        sent = await self.mirror_bot.send_message(
             chat_id=tg_chat_id,
             text=compose(True),
             parse_mode="HTML",

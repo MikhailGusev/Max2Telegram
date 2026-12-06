@@ -132,6 +132,7 @@ def _tg_message(text: str, *, user_id: int, name: str, reply_to: int | None = No
 async def test_max_to_tg_rendering_and_reply(tmp_path: Path):
     bridge, account, _ = _bridge(tmp_path)
     bridge.bot = _MirrorBot()
+    bridge.mirror_bot = bridge.bot
     account.storage.add_mirror(TG, MAX, "Коллеги")
     account.storage.link_mirror_msg(MAX, "orig", TG, 321)
     account.transport = SimpleNamespace(supports_media=True, chat_title=lambda c: "")
@@ -167,3 +168,33 @@ async def test_tg_to_max_prefix_and_reply(tmp_path: Path):
         (MAX, "и от меня", ""),
     ]
     assert account.storage.mirror_max_msg(TG, 77) == "max-new"
+
+
+def _handler_names(dp) -> set[str]:
+    return {h.callback.__name__ for h in dp.message.handlers}
+
+
+def test_separate_mirror_bot(tmp_path: Path):
+    from maxbridge.accounts import build_accounts
+    from maxbridge.core.licensing import load_license
+    from maxbridge.telegram.bridge import TelegramBridge
+
+    def make(mirror_token: str):
+        base = load_config(tmp_path / "нет.env")
+        base.db_path = tmp_path / "d" / "m.db"
+        base.max_mode, base.max_bot_token, base.owner_id = "botapi", "dummy", 111
+        base.telegram_token = "123456:" + "A" * 35
+        base.telegram_mirror_token = mirror_token
+        base.__post_init__()
+        accounts = build_accounts(base, AiAssistant(""), load_license(""))
+        return TelegramBridge(base, accounts, AiAssistant(""), load_license(""))
+
+    single = make("")
+    assert single.mirror_bot is single.bot and single.mirror_dp is None
+    assert "_on_mirror_message" in _handler_names(single.dp)
+
+    split = make("654321:" + "B" * 35)
+    assert split.mirror_bot is not split.bot and split.mirror_dp is not None
+    assert "_on_mirror_message" not in _handler_names(split.dp), "личный бот зеркалом не занимается"
+    assert {"_on_mirror_message", "_cmd_mirror_new", "_cmd_mirror_help"} <= _handler_names(split.mirror_dp)
+    assert "_cmd_write" not in _handler_names(split.mirror_dp), "личные команды в групповом боте недоступны"

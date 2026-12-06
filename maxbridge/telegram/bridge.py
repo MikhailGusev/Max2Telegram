@@ -116,6 +116,20 @@ class TelegramBridge(MirrorMixin):
             log.info("Telegram через прокси %s", _hide_proxy(config.telegram_proxy))
         self.bot = Bot(token=config.telegram_token, session=session)
         self.dp = Dispatcher()
+        # зеркальные группы могут жить в отдельном, «групповом» боте: у него
+        # своё имя для коллег и только команды зеркала. Нет токена — всё в
+        # основном боте, как раньше.
+        if config.telegram_mirror_token:
+            mirror_session = None
+            if config.telegram_proxy:
+                from aiogram.client.session.aiohttp import AiohttpSession
+
+                mirror_session = AiohttpSession(proxy=config.telegram_proxy)
+            self.mirror_bot = Bot(token=config.telegram_mirror_token, session=mirror_session)
+            self.mirror_dp: Dispatcher | None = Dispatcher()
+        else:
+            self.mirror_bot = self.bot
+            self.mirror_dp = None
         self._drafts: dict[tuple[str, int], list[str]] = {}
         # SaaS-онбординг: заполняется приложением через bind_onboarding(). Пусто —
         # приёма новых клиентов нет (мост работает только на аккаунтах владельца).
@@ -128,6 +142,8 @@ class TelegramBridge(MirrorMixin):
         self._read_done: set[tuple[str, int, str]] = set()   # уже прочитано (авто или вручную)
         self._read_tasks: set[asyncio.Task[None]] = set()
         self._register()
+        if self.mirror_dp is not None:
+            self.register_mirror(self.mirror_dp, with_help=True)
 
         for account in self.accounts:
             account.router.attach_telegram(AccountSink(self, account))
@@ -303,12 +319,17 @@ class TelegramBridge(MirrorMixin):
         keyboard: InlineKeyboardMarkup | None,
         *,
         reply: Any = None,
+        bot: Any = None,
     ) -> int | None:
         """Перекладывает вложение из MAX в Telegram настоящим файлом.
+
+        `bot` — каким ботом слать (для зеркальных групп свой бот), по умолчанию
+        основной.
 
         Возвращает None, если не получилось, — вызывающий отправит текст
         со ссылкой, чтобы сообщение не потерялось совсем.
         """
+        bot = bot or self.bot
         attachment = message.attachments[0]
         try:
             data, filename = await account.transport.fetch_attachment(message, 0)
@@ -349,26 +370,26 @@ class TelegramBridge(MirrorMixin):
 
         try:
             if attachment.kind == "photo":
-                sent = await self.bot.send_photo(photo=file, **common)
+                sent = await bot.send_photo(photo=file, **common)
             elif attachment.kind == "video":
-                sent = await self.bot.send_video(video=file, **common)
+                sent = await bot.send_video(video=file, **common)
             elif attachment.kind in {"audio", "voice"}:
                 try:
-                    sent = await self.bot.send_voice(voice=file, **common)
+                    sent = await bot.send_voice(voice=file, **common)
                 except TelegramBadRequest as exc:
                     # голосовым не взял (формат, запрет голосовых в чате) —
                     # отдаём файлом, чтобы запись не потерялась
                     log.info("голосовым не принял (%s) — отправляю файлом", exc)
                     file = BufferedInputFile(data, filename=filename)
-                    sent = await self.bot.send_document(document=file, **common)
+                    sent = await bot.send_document(document=file, **common)
             else:
-                sent = await self.bot.send_document(document=file, **common)
+                sent = await bot.send_document(document=file, **common)
         except TelegramBadRequest as exc:
             log.warning("Telegram не принял вложение: %s", exc)
             return None
 
         if len(message.attachments) > 1:
-            await self.bot.send_message(
+            await bot.send_message(
                 chat_id=target_chat_id,
                 message_thread_id=thread_id,
                 text=f"…и ещё вложений: {len(message.attachments) - 1}",
@@ -380,7 +401,7 @@ class TelegramBridge(MirrorMixin):
         if attachment.kind in {"audio", "voice"} and not recognized:
             self._spawn(
                 self._transcribe_later(
-                    account, message, target_chat_id, thread_id, sent.message_id, short
+                    account, message, target_chat_id, thread_id, sent.message_id, short, bot=bot
                 )
             )
         return sent.message_id
@@ -400,8 +421,11 @@ class TelegramBridge(MirrorMixin):
         thread_id: int | None,
         tg_msg_id: int,
         caption: str,
+        *,
+        bot: Any = None,
     ) -> None:
         """Расшифровка голосового средствами MAX -> текст под голосовым."""
+        bot = bot or self.bot
         try:
             text = await account.transport.transcribe_voice(message, 0)
         except Exception as exc:  # noqa: BLE001 - расшифровка — бонус, не критично
@@ -415,7 +439,7 @@ class TelegramBridge(MirrorMixin):
         new_caption = f"{caption}\n\n{addition}" if caption else addition
         try:
             if len(new_caption) <= 1024:
-                await self.bot.edit_message_caption(
+                await bot.edit_message_caption(
                     chat_id=chat_id,
                     message_id=tg_msg_id,
                     caption=new_caption,
@@ -424,7 +448,7 @@ class TelegramBridge(MirrorMixin):
                 )
             else:
                 # длинная расшифровка в подпись не влезает — отдельным ответом
-                await self.bot.send_message(
+                await bot.send_message(
                     chat_id=chat_id,
                     message_thread_id=thread_id,
                     reply_to_message_id=tg_msg_id,
@@ -737,12 +761,9 @@ class TelegramBridge(MirrorMixin):
         dp.message.register(self._cmd_clients, Command("clients"))
         dp.message.register(self._cmd_registration, Command("registration"))
         dp.message.register(self._cmd_help, Command("help"))
-        dp.message.register(self._cmd_mirror_new, Command("mirror_new"))
-        dp.message.register(self._cmd_mirror_link, Command("mirror_link"))
-        dp.message.register(self._cmd_unmirror, Command("unmirror"))
-        dp.message.register(self._cmd_mirror, Command("mirror"))
-        # зеркальные группы — раньше тем и лички: там обычные люди, не владелец
-        dp.message.register(self._on_mirror_message, self.is_mirror_chat)
+        if self.mirror_dp is None:
+            # своего бота у зеркала нет — его команды живут в основном
+            self.register_mirror(dp)
         dp.message.register(self._on_topic_reply, F.message_thread_id.is_not(None), F.text)
         dp.message.register(
             self._on_topic_media,
@@ -1712,7 +1733,20 @@ class TelegramBridge(MirrorMixin):
             log.error("Telegram отверг токен: проверь TELEGRAM_BOT_TOKEN в .env")
             raise
         log.info("Telegram-бот @%s запущен, аккаунтов MAX: %d", me.username, len(self.accounts))
-        await self.dp.start_polling(self.bot, handle_signals=False)
+        if self.mirror_dp is None:
+            await self.dp.start_polling(self.bot, handle_signals=False)
+            return
+        try:
+            mirror_me = await self.mirror_bot.get_me()
+            log.info("бот зеркальных групп @%s запущен", mirror_me.username)
+        except Exception:  # noqa: BLE001 - без группового бота личный мост всё равно живёт
+            log.exception("бот зеркальных групп не запустился (TELEGRAM_MIRROR_BOT_TOKEN)")
+            await self.dp.start_polling(self.bot, handle_signals=False)
+            return
+        await asyncio.gather(
+            self.dp.start_polling(self.bot, handle_signals=False),
+            self.mirror_dp.start_polling(self.mirror_bot, handle_signals=False),
+        )
 
     async def notify(self, account: Account, text: str, **kwargs: Any) -> None:
         """Личное сообщение владельцу аккаунта (сводки, радар незакрытых)."""
@@ -1733,3 +1767,5 @@ class TelegramBridge(MirrorMixin):
 
     async def close(self) -> None:
         await self.bot.session.close()
+        if self.mirror_bot is not self.bot:
+            await self.mirror_bot.session.close()

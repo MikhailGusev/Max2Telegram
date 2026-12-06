@@ -41,6 +41,8 @@ class Config:
     #: прокси для Telegram. Нужен там, где провайдер режет api.telegram.org
     #: (частый случай на российских хостингах). MAX всё равно идёт напрямую.
     telegram_proxy: str
+    #: отдельный бот для зеркальных групп (пусто — зеркало в основном боте)
+    telegram_mirror_token: str
 
     max_mode: str  # userbot | botapi
     max_phone: str
@@ -152,6 +154,7 @@ def load_config(env_file: str | os.PathLike[str] | None = None) -> Config:
         owner_id=_int("TELEGRAM_OWNER_ID", 0),
         forum_chat_id=_int("TELEGRAM_FORUM_CHAT_ID", 0),
         telegram_proxy=os.getenv("TELEGRAM_PROXY", "").strip(),
+        telegram_mirror_token=os.getenv("TELEGRAM_MIRROR_BOT_TOKEN", "").strip(),
         max_mode=os.getenv("MAX_MODE", "userbot").strip().lower(),
         max_phone=os.getenv("MAX_PHONE", "").strip(),
         max_bot_token=os.getenv("MAX_BOT_TOKEN", "").strip(),
