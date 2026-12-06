@@ -47,6 +47,17 @@ USER_AGENT = (
     "Chrome/141.0.0.0 Safari/537.36"
 )
 
+def msg_id(value: Any) -> Any:
+    """id сообщения для MAX: число (int64), если похоже на число.
+
+    В JSON-протоколе сервер принимал строку, в бинарном (msgpack, с 19.11.2026)
+    схема строгая — строка даёт proto.payload, а на пометке прочитанным MAX
+    ещё и рвёт соединение.
+    """
+    text = str(value).strip()
+    return int(text) if text.lstrip("-").isdigit() else value
+
+
 PacketHandler = Callable[[dict[str, Any]], Awaitable[None]]
 
 
@@ -532,7 +543,7 @@ class MaxWSClient:
             "attaches": attaches or [],
         }
         if reply_to:
-            message["link"] = {"type": "REPLY", "messageId": str(reply_to)}
+            message["link"] = {"type": "REPLY", "messageId": msg_id(reply_to)}
         return await self.invoke(
             Op.SEND_MESSAGE, {"chatId": int(chat_id), "message": message, "notify": notify}
         )
@@ -576,7 +587,7 @@ class MaxWSClient:
             Op.EDIT_MESSAGE,
             {
                 "chatId": int(chat_id),
-                "messageId": str(message_id),
+                "messageId": msg_id(message_id),
                 "text": text,
                 "elements": [],
                 "attachments": [],
@@ -586,7 +597,7 @@ class MaxWSClient:
     async def delete_message(self, chat_id: int, message_id: str, for_me: bool = False) -> dict[str, Any]:
         return await self.invoke(
             Op.DELETE_MESSAGE,
-            {"chatId": int(chat_id), "messageIds": [str(message_id)], "forMe": for_me},
+            {"chatId": int(chat_id), "messageIds": [msg_id(message_id)], "forMe": for_me},
         )
 
     async def mark_read(self, chat_id: int, message_id: str) -> dict[str, Any]:
@@ -596,8 +607,9 @@ class MaxWSClient:
             {
                 "type": "READ_MESSAGE",
                 "chatId": int(chat_id),
-                "messageId": str(message_id),
-                "mark": random.randint(1_750_000_000_000, 2_000_000_000_000),
+                "messageId": msg_id(message_id),
+                # как web.max.ru: отметка — время (мс), до которого прочитано
+                "mark": int(time.time() * 1000),
             },
         )
 
@@ -855,7 +867,7 @@ class MaxWSClient:
             Op.REACTION,
             {
                 "chatId": int(chat_id),
-                "messageId": str(message_id),
+                "messageId": msg_id(message_id),
                 "reaction": {"reactionType": "EMOJI", "id": emoji},
             },
         )
