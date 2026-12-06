@@ -88,7 +88,8 @@ CREATE TABLE IF NOT EXISTS mirrors (
     tg_chat_id  INTEGER PRIMARY KEY,
     max_chat_id INTEGER NOT NULL UNIQUE,
     title       TEXT NOT NULL DEFAULT '',
-    created_at  INTEGER NOT NULL
+    created_at  INTEGER NOT NULL,
+    inbox       INTEGER NOT NULL DEFAULT 0  -- дублировать в личный форум (контроль)
 );
 -- соответствие сообщений в зеркале — чтобы ответы оставались ответами
 CREATE TABLE IF NOT EXISTS mirror_msgs (
@@ -136,6 +137,10 @@ class Storage:
                 "UPDATE chats SET tg_topic_title = title"
                 " WHERE tg_topic_id IS NOT NULL AND tg_topic_id <> 0 AND title <> ''"
             )
+
+        mirror_cols = {row["name"] for row in self._db.execute("PRAGMA table_info(mirrors)")}
+        if "inbox" not in mirror_cols:
+            self._db.execute("ALTER TABLE mirrors ADD COLUMN inbox INTEGER NOT NULL DEFAULT 0")
 
     def close(self) -> None:
         with self._lock:
@@ -434,6 +439,13 @@ class Storage:
             self._db.execute(
                 "INSERT INTO mirrors (tg_chat_id, max_chat_id, title, created_at) VALUES (?, ?, ?, ?)",
                 (tg_chat_id, max_chat_id, title, int(time.time())),
+            )
+            self._db.commit()
+
+    def set_mirror_inbox(self, tg_chat_id: int, on: bool) -> None:
+        with self._lock:
+            self._db.execute(
+                "UPDATE mirrors SET inbox = ? WHERE tg_chat_id = ?", (int(on), tg_chat_id)
             )
             self._db.commit()
 

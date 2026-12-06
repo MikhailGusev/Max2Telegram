@@ -75,6 +75,7 @@ class MirrorMixin:
         "/mirror_new Название — создать группу в MAX и связать\n"
         "/mirror Название — связать с существующей группой MAX\n"
         "/mirror_link — ссылка-приглашение в группу MAX\n"
+        "/mirror_inbox — копия группы в личный MaxBridge (вкл/выкл)\n"
         "/unmirror — отвязать\n\n"
         "Команды принимаю только от владельца моста."
     )
@@ -86,6 +87,7 @@ class MirrorMixin:
         dp.message.register(self._cmd_mirror_new, Command("mirror_new"))
         dp.message.register(self._cmd_mirror_link, Command("mirror_link"))
         dp.message.register(self._cmd_unmirror, Command("unmirror"))
+        dp.message.register(self._cmd_mirror_inbox, Command("mirror_inbox"))
         dp.message.register(self._cmd_mirror, Command("mirror"))
         # обычные сообщения связанных групп — раньше тем и лички основного бота
         dp.message.register(self._on_mirror_message, self.is_mirror_chat)
@@ -221,6 +223,25 @@ class MirrorMixin:
         await message.answer(
             f"Ссылка в группу MAX:\n{link}" if link else "MAX не выдал ссылку.",
             disable_web_page_preview=True,
+        )
+
+    async def _cmd_mirror_inbox(self, message: Message) -> None:
+        """Вкл/выкл копию группы в личный форум владельца (для контроля)."""
+        if not await self._guard(message):
+            return
+        found = self._mirror_of(message.chat.id)
+        if found is None:
+            await message.answer("Эта группа не связана с MAX.")
+            return
+        account, _ = found
+        arg = _arg(message.text).lower()
+        current = bool(account.storage.mirror_by_tg(message.chat.id)["inbox"])
+        on = arg in ("on", "вкл", "да", "1") if arg else not current
+        account.storage.set_mirror_inbox(message.chat.id, on)
+        await message.answer(
+            "👁 Копия этой группы теперь приходит и в личный MaxBridge — отдельной темой."
+            if on
+            else "Копия в личный MaxBridge выключена."
         )
 
     async def _cmd_unmirror(self, message: Message) -> None:

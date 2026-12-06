@@ -20,6 +20,7 @@ from ..db import Storage
 from ..models import MaxMessage
 from ..transports.base import MaxTransport
 from . import rules
+from .rules import Verdict
 from .ai import AiAssistant
 from .rules import Verdict
 
@@ -148,8 +149,8 @@ class Router:
         if message.outgoing and not message.sender_name:
             # в общей группе «Я» непонятно — подписываем настоящим именем
             message.sender_name = self.transport.my_name()
-        self.storage.save_message(message)
         if self.telegram is None:
+            self.storage.save_message(message)
             return
         if message.outgoing:
             task = asyncio.create_task(self._mirror_own_later(message, tg_chat_id))
@@ -157,6 +158,21 @@ class Router:
             task.add_done_callback(self._tasks.discard)
             return
         await self._deliver_mirror(message, tg_chat_id)
+        await self._mirror_to_inbox(message)
+
+    async def _mirror_to_inbox(self, message: MaxMessage) -> None:
+        """Копия в личный форум владельца — если для этой группы включён контроль."""
+        mirror = self.storage.mirror_by_max(message.chat_id)
+        row_id = self.storage.save_message(message)
+        if mirror is None or not mirror["inbox"] or self.telegram is None:
+            return
+        try:
+            tg_id = await self.telegram.deliver(message, Verdict())
+        except Exception:  # noqa: BLE001
+            log.exception("зеркало: копия в личный форум не ушла")
+            return
+        if tg_id and row_id:
+            self.storage.link_tg_message(row_id, tg_id)
 
     async def _mirror_own_later(self, message: MaxMessage, tg_chat_id: int) -> None:
         # эхо может прийти раньше, чем ответ на нашу же отправку — подождём,
@@ -169,6 +185,7 @@ class Router:
         if (message.chat_id, str(message.message_id)) in self._mirror_sent:
             return
         await self._deliver_mirror(message, tg_chat_id)
+        await self._mirror_to_inbox(message)
 
     async def _deliver_mirror(self, message: MaxMessage, tg_chat_id: int) -> None:
         assert self.telegram is not None
@@ -188,6 +205,7 @@ class Router:
         try:
             message_id = await self.send_to_max(chat_id, text, reply_to=reply_to)
             self.remember_mirror_sent(chat_id, message_id)
+            await self._sent_to_inbox(chat_id, message_id, text)
             return message_id
         finally:
             self._mirror_inflight[chat_id] -= 1
@@ -201,9 +219,32 @@ class Router:
                 chat_id, data, filename=filename, kind=kind, caption=caption, reply_to=reply_to
             )
             self.remember_mirror_sent(chat_id, message_id)
+            label = f"📎 {filename}"
+            await self._sent_to_inbox(chat_id, message_id, f"{caption}\n{label}" if caption else label)
             return message_id
         finally:
             self._mirror_inflight[chat_id] -= 1
+
+    async def _sent_to_inbox(self, chat_id: int, message_id: str, text: str) -> None:
+        """То, что мост положил в MAX-группу из Telegram, — в личный форум,
+        ровно в том виде, как это видят в MAX (для контроля)."""
+        mirror = self.storage.mirror_by_max(chat_id)
+        if mirror is None or not mirror["inbox"] or self.telegram is None:
+            return
+        self._seen.add((chat_id, str(message_id)))  # эхо этого сообщения уже не нужно
+        copy = MaxMessage(
+            chat_id=chat_id,
+            message_id=str(message_id),
+            text=text,
+            outgoing=True,
+            sender_name=self.transport.my_name() or "Я",
+            chat_title=self.transport.chat_title(chat_id) or str(mirror["title"] or ""),
+            chat_kind="chat",
+        )
+        try:
+            await self.telegram.deliver(copy, Verdict())
+        except Exception:  # noqa: BLE001
+            log.exception("зеркало: копия отправленного в личный форум не ушла")
 
     def remember_mirror_sent(self, chat_id: int, message_id: str) -> None:
         if not message_id:

@@ -208,3 +208,19 @@ async def test_owner_message_signed_with_real_name(setup):
     await router.handle_max_message(m)
     await asyncio.sleep(0.1)
     assert sink.mirror[0][0].sender_name == "Михаил Гусев"
+
+
+async def test_inbox_copy_when_enabled(setup):
+    router, storage, sink = setup
+    await router.handle_max_message(msg("q1"))
+    assert sink.forum == [], "по умолчанию в личный форум не дублируем"
+    storage.set_mirror_inbox(TG, True)
+    await router.handle_max_message(msg("q2"))
+    assert [m.message_id for m in sink.forum] == ["q2"]
+    # отправленное из TG — копией «как в MAX», а эхо не задваивает
+    router.transport.my_name = lambda: "Михаил"
+    sent_id = await router.mirror_send(MAX, "Иван (TG):\nпривет")
+    await router.handle_max_message(msg(sent_id, outgoing=True, text="Иван (TG):\nпривет"))
+    await asyncio.sleep(0.1)
+    assert [m.text for m in sink.forum][-1] == "Иван (TG):\nпривет"
+    assert len(sink.forum) == 2 and len(sink.mirror) == 2
