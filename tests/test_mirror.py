@@ -1,0 +1,169 @@
+"""Зеркальные группы TG <-> MAX: маршрут, ответы, защита от эха."""
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from maxbridge.config import load_config
+from maxbridge.core.ai import AiAssistant
+from maxbridge.core.router import Router
+from maxbridge.db import Storage
+from maxbridge.models import MaxMessage
+from maxbridge.telegram.mirror import max_text_from_tg, tg_author
+from tests.test_router import FakeTransport
+
+TG = -100777
+MAX = 555
+
+
+class MirrorSink:
+    def __init__(self) -> None:
+        self.forum: list[MaxMessage] = []
+        self.mirror: list[tuple[MaxMessage, int]] = []
+
+    async def deliver(self, message, verdict):  # noqa: ANN001
+        self.forum.append(message)
+        return 1
+
+    async def deliver_mirror(self, message, tg_chat_id):  # noqa: ANN001
+        self.mirror.append((message, tg_chat_id))
+        return 9000 + len(self.mirror)
+
+
+@pytest.fixture()
+def setup(tmp_path: Path):
+    config = load_config(tmp_path / "нет.env")
+    config.db_path = tmp_path / "t.db"
+    config.stealth_mode = True
+    storage = Storage(config.db_path)
+    router = Router(config, storage, FakeTransport(), AiAssistant(""))
+    sink = MirrorSink()
+    router.attach_telegram(sink)
+    storage.add_mirror(TG, MAX, "Коллеги")
+    router.MIRROR_ECHO_WAIT = 0.05
+    return router, storage, sink
+
+
+def msg(mid: str, *, outgoing=False, text="привет", reply_to="", chat=MAX) -> MaxMessage:
+    return MaxMessage(chat_id=chat, message_id=mid, text=text, sender_id=7, sender_name="Мария",
+                      outgoing=outgoing, reply_to=reply_to)
+
+
+async def test_incoming_goes_to_mirror_not_forum(setup):
+    router, storage, sink = setup
+    await router.handle_max_message(msg("m1"))
+    assert [(m.message_id, t) for m, t in sink.mirror] == [("m1", TG)]
+    assert sink.forum == []
+    assert storage.mirror_tg_msg(MAX, "m1") == 9001
+
+
+async def test_other_chats_still_go_to_forum(setup):
+    router, _, sink = setup
+    await router.handle_max_message(msg("x1", chat=999))
+    assert len(sink.forum) == 1 and sink.mirror == []
+
+
+async def test_echo_of_our_send_is_dropped(setup):
+    router, _, sink = setup
+    sent_id = await router.mirror_send(MAX, "Иван (TG):\nпривет")
+    await router.handle_max_message(msg(sent_id, outgoing=True))
+    await asyncio.sleep(0.1)
+    assert sink.mirror == [], "своё же пересланное не возвращаем в TG"
+
+
+async def test_owner_writing_in_max_app_is_mirrored(setup):
+    router, _, sink = setup
+    await router.handle_max_message(msg("own-1", outgoing=True, text="написал из MAX"))
+    await asyncio.sleep(0.1)
+    assert [m.message_id for m, _ in sink.mirror] == ["own-1"]
+
+
+def test_storage_links_both_ways(tmp_path: Path):
+    storage = Storage(tmp_path / "s.db")
+    storage.add_mirror(TG, MAX, "x")
+    storage.link_mirror_msg(MAX, "m5", TG, 42)
+    assert storage.mirror_max_msg(TG, 42) == "m5"
+    assert storage.mirror_tg_msg(MAX, "m5") == 42
+    # перепривязка группы убирает старую связь
+    storage.add_mirror(TG, 777, "y")
+    assert storage.mirror_by_max(MAX) is None and storage.mirror_by_tg(TG)["max_chat_id"] == 777
+    assert storage.remove_mirror(TG) and storage.mirror_by_tg(TG) is None
+
+
+def test_tg_text_format():
+    assert max_text_from_tg("Иван Петров", "привет", is_owner=False) == "Иван Петров (TG):\nпривет"
+    assert max_text_from_tg("Михаил", "привет", is_owner=True) == "привет"
+    user = SimpleNamespace(full_name="Иван Петров", username="ivan")
+    assert tg_author(SimpleNamespace(from_user=user, sender_chat=None)) == "Иван Петров"
+
+
+# ------------------------------------------------------- Telegram-сторона
+from maxbridge.models import Attachment  # noqa: E402
+from tests.test_topics import _bridge  # noqa: E402
+
+
+class _MirrorBot:
+    def __init__(self) -> None:
+        self.sent: list[dict] = []
+
+    async def send_message(self, **kw):
+        self.sent.append(kw)
+        return SimpleNamespace(message_id=500 + len(self.sent))
+
+
+def _tg_message(text: str, *, user_id: int, name: str, reply_to: int | None = None):
+    replies = []
+    return SimpleNamespace(
+        chat=SimpleNamespace(id=TG, type="supergroup"),
+        from_user=SimpleNamespace(id=user_id, full_name=name, username=None),
+        sender_chat=None,
+        text=text,
+        caption=None,
+        photo=None, document=None, video=None, voice=None, audio=None,
+        reply_to_message=SimpleNamespace(message_id=reply_to) if reply_to else None,
+        message_id=77,
+        reply=lambda t: replies.append(t),
+    )
+
+
+async def test_max_to_tg_rendering_and_reply(tmp_path: Path):
+    bridge, account, _ = _bridge(tmp_path)
+    bridge.bot = _MirrorBot()
+    account.storage.add_mirror(TG, MAX, "Коллеги")
+    account.storage.link_mirror_msg(MAX, "orig", TG, 321)
+    account.transport = SimpleNamespace(supports_media=True, chat_title=lambda c: "")
+    m = MaxMessage(chat_id=MAX, message_id="m1", text="есть <идея>", sender_name="Мария",
+                   reply_to="orig",
+                   attachments=[Attachment(kind="contact", name="👤 Бирюкова, +7916")])
+    tg_id = await bridge.deliver_mirror(account, m, TG)
+    sent = bridge.bot.sent[-1]
+    assert tg_id == 501 and sent["chat_id"] == TG
+    assert sent["text"].startswith("<b>Мария</b> · MAX\nесть &lt;идея&gt;")
+    assert "👤 Бирюкова" in sent["text"]
+    assert sent["reply_parameters"].message_id == 321
+
+
+async def test_tg_to_max_prefix_and_reply(tmp_path: Path):
+    bridge, account, _ = _bridge(tmp_path)
+    account.storage.add_mirror(TG, MAX, "Коллеги")
+    account.storage.link_mirror_msg(MAX, "max-orig", TG, 55)
+    calls = []
+
+    async def mirror_send(chat_id, text, *, reply_to=""):  # noqa: ANN001
+        calls.append((chat_id, text, reply_to))
+        return "max-new"
+
+    account.router.mirror_send = mirror_send
+    assert bridge.is_mirror_chat(_tg_message("x", user_id=1, name="a"))
+
+    await bridge._on_mirror_message(_tg_message("привет всем", user_id=222, name="Иван Петров", reply_to=55))
+    await bridge._on_mirror_message(_tg_message("и от меня", user_id=111, name="Михаил"))  # владелец
+    await bridge._on_mirror_message(_tg_message("/start", user_id=222, name="Иван Петров"))
+    assert calls == [
+        (MAX, "Иван Петров (TG):\nпривет всем", "max-orig"),
+        (MAX, "и от меня", ""),
+    ]
+    assert account.storage.mirror_max_msg(TG, 77) == "max-new"

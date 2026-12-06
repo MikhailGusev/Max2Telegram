@@ -38,6 +38,8 @@ class TelegramSink(Protocol):
 
     async def deliver(self, message: MaxMessage, verdict: Verdict) -> int | None: ...
 
+    async def deliver_mirror(self, message: MaxMessage, tg_chat_id: int) -> int | None: ...
+
 
 class Router:
     def __init__(
@@ -54,6 +56,14 @@ class Router:
         self.telegram: TelegramSink | None = None
         self.billing: Any = None
         self._seen: set[tuple[int, str]] = set()
+        # что мы сами положили в зеркальные группы MAX — их эхо не возвращаем в TG
+        self._mirror_sent: set[tuple[int, str]] = set()
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._mirror_inflight: dict[int, int] = {}
+
+    #: сколько ждать ответа на нашу отправку, прежде чем решить, что «своё»
+    #: сообщение в зеркальной группе написано владельцем в приложении MAX
+    MIRROR_ECHO_WAIT = 3.0
 
     def attach_telegram(self, sink: TelegramSink) -> None:
         self.telegram = sink
@@ -75,6 +85,11 @@ class Router:
         # плодили мусорные темы «MAX 473269620» с «· неизвестный 📎 system».
         if not message.outgoing and is_service_message(message):
             log.debug("служебное сообщение в чате %s — не доставляю", message.chat_id)
+            return
+
+        mirror = self.storage.mirror_by_max(message.chat_id)
+        if mirror is not None:
+            await self._handle_mirror(message, int(mirror["tg_chat_id"]))
             return
 
         title = message.chat_title or self.transport.chat_title(message.chat_id)
@@ -119,6 +134,80 @@ class Router:
                 await self.transport.mark_read(message.chat_id, str(message.message_id))
             except Exception as exc:  # noqa: BLE001
                 log.debug("не смог пометить прочитанным: %s", exc)
+
+    # ------------------------------------------------------- зеркальные группы
+    async def _handle_mirror(self, message: MaxMessage, tg_chat_id: int) -> None:
+        """Сообщение из зеркальной группы MAX -> в связанную группу Telegram.
+
+        Не идёт в личный форум владельца, без приоритетов и AI: это общая
+        группа, в Telegram её и так видят все. Своё сообщение (с моего
+        аккаунта) — либо эхо того, что мост переложил из TG (его пропускаем),
+        либо владелец написал прямо в MAX (его показываем в TG).
+        """
+        message.chat_title = message.chat_title or self.transport.chat_title(message.chat_id)
+        self.storage.save_message(message)
+        if self.telegram is None:
+            return
+        if message.outgoing:
+            task = asyncio.create_task(self._mirror_own_later(message, tg_chat_id))
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+            return
+        await self._deliver_mirror(message, tg_chat_id)
+
+    async def _mirror_own_later(self, message: MaxMessage, tg_chat_id: int) -> None:
+        # эхо может прийти раньше, чем ответ на нашу же отправку — подождём,
+        # пока в этот чат не закончатся наши отправки (большой файл — долго)
+        await asyncio.sleep(self.MIRROR_ECHO_WAIT)
+        for _ in range(240):
+            if not self._mirror_inflight.get(message.chat_id):
+                break
+            await asyncio.sleep(0.5)
+        if (message.chat_id, str(message.message_id)) in self._mirror_sent:
+            return
+        await self._deliver_mirror(message, tg_chat_id)
+
+    async def _deliver_mirror(self, message: MaxMessage, tg_chat_id: int) -> None:
+        assert self.telegram is not None
+        try:
+            tg_id = await self.telegram.deliver_mirror(message, tg_chat_id)
+        except Exception:  # noqa: BLE001 - доставка не должна ронять приём
+            log.exception("зеркало: не смог переложить сообщение из MAX в Telegram")
+            return
+        if tg_id:
+            self.storage.link_mirror_msg(message.chat_id, str(message.message_id), tg_chat_id, tg_id)
+
+    async def mirror_send(
+        self, chat_id: int, text: str, *, reply_to: str = ""
+    ) -> str:
+        """Текст из зеркальной TG-группы -> в группу MAX (эхо не вернётся)."""
+        self._mirror_inflight[chat_id] = self._mirror_inflight.get(chat_id, 0) + 1
+        try:
+            message_id = await self.send_to_max(chat_id, text, reply_to=reply_to)
+            self.remember_mirror_sent(chat_id, message_id)
+            return message_id
+        finally:
+            self._mirror_inflight[chat_id] -= 1
+
+    async def mirror_send_media(
+        self, chat_id: int, data: bytes, *, filename: str, kind: str, caption: str, reply_to: str = ""
+    ) -> str:
+        self._mirror_inflight[chat_id] = self._mirror_inflight.get(chat_id, 0) + 1
+        try:
+            message_id = await self.send_media_to_max(
+                chat_id, data, filename=filename, kind=kind, caption=caption, reply_to=reply_to
+            )
+            self.remember_mirror_sent(chat_id, message_id)
+            return message_id
+        finally:
+            self._mirror_inflight[chat_id] -= 1
+
+    def remember_mirror_sent(self, chat_id: int, message_id: str) -> None:
+        if not message_id:
+            return
+        self._mirror_sent.add((chat_id, str(message_id)))
+        if len(self._mirror_sent) > 5000:
+            self._mirror_sent = set(list(self._mirror_sent)[-2000:])
 
     async def _maybe_refine(self, message: MaxMessage, verdict: Verdict) -> Verdict:
         """Спрашиваем модель только там, где правила не дали уверенного ответа."""

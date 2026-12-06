@@ -1,0 +1,293 @@
+"""Зеркальные группы: группа Telegram <-> группа MAX, все видят всех.
+
+Кто-то из коллег есть только в MAX, кто-то только в Telegram. Бот сидит в
+TG-группе (админом — иначе не видит обычные сообщения), а в MAX пишет от
+аккаунта владельца моста:
+
+  * TG -> MAX: «Иван Петров (TG):\\nтекст», фото и файлы — файлами;
+    сообщения самого владельца уходят без подписи (это и так он);
+  * MAX -> TG: «<b>Мария</b> · MAX» + текст/файл;
+  * ответы остаются ответами в обе стороны (таблица mirror_msgs);
+  * эхо собственных отправок в MAX назад не возвращается (Router).
+
+Команды (только владелец, внутри TG-группы):
+  /mirror_new [название] — создать группу в MAX и связать с этой
+  /mirror имя|id         — связать с существующей группой MAX
+  /mirror_link           — ссылка-приглашение в группу MAX
+  /unmirror              — разорвать связь
+"""
+
+from __future__ import annotations
+
+import html
+import logging
+from typing import TYPE_CHECKING, Any
+
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.types import Message, ReplyParameters
+
+from ..core.rules import Verdict
+from ..models import INLINE_KINDS, MaxMessage
+
+if TYPE_CHECKING:
+    from ..accounts import Account
+
+log = logging.getLogger("maxbridge.mirror")
+
+MEDIA_FILTER_KINDS = ("photo", "document", "video", "voice", "audio")
+
+
+def _arg(text: str | None) -> str:
+    parts = (text or "").split(maxsplit=1)
+    return parts[1].strip() if len(parts) > 1 else ""
+
+
+def tg_author(message: Message) -> str:
+    user = message.from_user
+    if message.sender_chat is not None:  # анонимный админ / пост от имени группы
+        return message.sender_chat.title or "Группа"
+    if user is None:
+        return "Кто-то"
+    return user.full_name or (f"@{user.username}" if user.username else "Кто-то")
+
+
+def max_text_from_tg(author: str, text: str, *, is_owner: bool) -> str:
+    """Как сообщение из Telegram выглядит в MAX."""
+    text = text.strip()
+    if is_owner:
+        return text
+    return f"{author} (TG):\n{text}" if text else f"{author} (TG)"
+
+
+class MirrorMixin:
+    """Подмешивается в TelegramBridge. Опирается на его bot/accounts/_guard/…"""
+
+    bot: Any
+    accounts: Any
+
+    # ------------------------------------------------------------ поиск связи
+    def _mirror_of(self, tg_chat_id: int) -> tuple["Account", int] | None:
+        for account in self.accounts:
+            row = account.storage.mirror_by_tg(tg_chat_id)
+            if row is not None:
+                return account, int(row["max_chat_id"])
+        return None
+
+    def is_mirror_chat(self, message: Message) -> bool:
+        """Фильтр aiogram: сообщение из группы, связанной зеркалом."""
+        if message.chat.type not in ("group", "supergroup"):
+            return False
+        return self._mirror_of(message.chat.id) is not None
+
+    async def _mirror_owner_account(self, message: Message) -> "Account | None":
+        if message.chat.type not in ("group", "supergroup"):
+            await message.answer("Эту команду нужно дать внутри группы Telegram, которую зеркалим.")
+            return None
+        owned = self.accounts.owned_by(message.from_user.id) if message.from_user else []
+        if not owned:
+            return None
+        return owned[0]
+
+    async def _bot_sees_everything(self, chat_id: int) -> bool:
+        try:
+            me = await self.bot.get_me()
+            member = await self.bot.get_chat_member(chat_id, me.id)
+        except Exception:  # noqa: BLE001
+            return True  # не знаем — не пугаем зря
+        return member.status in ("administrator", "creator") or bool(me.can_read_all_group_messages)
+
+    async def _admin_hint(self, chat_id: int) -> str:
+        if await self._bot_sees_everything(chat_id):
+            return ""
+        return (
+            "\n\n⚠️ Сделай меня <b>администратором</b> этой группы — иначе я вижу "
+            "только команды, а обычные сообщения коллег в MAX не попадут."
+        )
+
+    # ---------------------------------------------------------------- команды
+    async def _cmd_mirror_new(self, message: Message) -> None:
+        if not await self._guard(message):
+            return
+        account = await self._mirror_owner_account(message)
+        if account is None:
+            return
+        if self._mirror_of(message.chat.id) is not None:
+            await message.answer("Эта группа уже связана с MAX. Ссылка: /mirror_link, отвязать: /unmirror")
+            return
+        title = _arg(message.text) or (message.chat.title or "Группа")
+        try:
+            max_chat_id, link = await account.transport.create_group(title[:200])
+        except Exception as exc:  # noqa: BLE001
+            log.exception("зеркало: не смог создать группу в MAX")
+            await message.answer(f"Не смог создать группу в MAX: {exc}")
+            return
+        account.storage.add_mirror(message.chat.id, max_chat_id, title)
+        account.storage.upsert_chat(max_chat_id, title, "chat")
+        log.info("зеркало: TG %s <-> MAX %s «%s» (создана)", message.chat.id, max_chat_id, title)
+        link_line = (
+            f"Ссылка для коллег в MAX:\n{html.escape(link)}"
+            if link
+            else "Ссылку получить не удалось — попробуй /mirror_link"
+        )
+        await message.answer(
+            f"✅ Группа MAX «{html.escape(title)}» создана и связана с этой.\n\n"
+            f"{link_line}\n\n"
+            "Всё, что пишут здесь, появится там, и наоборот."
+            + await self._admin_hint(message.chat.id),
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
+
+    async def _cmd_mirror(self, message: Message) -> None:
+        if not await self._guard(message):
+            return
+        account = await self._mirror_owner_account(message)
+        if account is None:
+            return
+        query = _arg(message.text)
+        if not query:
+            await message.answer(
+                "С какой группой MAX связать? Например: /mirror Коллеги\n"
+                "Создать новую группу в MAX: /mirror_new Название"
+            )
+            return
+        if query.lstrip("-").isdigit():
+            max_chat_id, title = int(query), account.transport.chat_title(int(query)) or query
+        else:
+            # зеркалим только группы: личный диалог с одним человеком — не то
+            matches = [
+                m
+                for m in account.transport.find_chats(query, limit=8)
+                if account.transport.chat_kind(m[0]) in ("chat", "channel")
+            ]
+            if not matches:
+                await message.answer(f"Не нашёл в MAX группу «{query}».")
+                return
+            if len(matches) > 1:
+                listing = "\n".join(f"{t} — /mirror {cid}" for cid, t in matches)
+                await message.answer(f"Нашёл несколько, выбери:\n{listing}")
+                return
+            max_chat_id, title = matches[0]
+        account.storage.add_mirror(message.chat.id, max_chat_id, title)
+        log.info("зеркало: TG %s <-> MAX %s «%s» (связана)", message.chat.id, max_chat_id, title)
+        await message.answer(
+            f"✅ Связал с группой MAX «{html.escape(title)}»." + await self._admin_hint(message.chat.id),
+            parse_mode="HTML",
+        )
+
+    async def _cmd_mirror_link(self, message: Message) -> None:
+        if not await self._guard(message):
+            return
+        found = self._mirror_of(message.chat.id)
+        if found is None:
+            await message.answer("Эта группа не связана с MAX. Создать: /mirror_new Название")
+            return
+        account, max_chat_id = found
+        try:
+            link = await account.transport.invite_link(max_chat_id)
+            if not link:
+                link = await account.transport.invite_link(max_chat_id, new=True)
+        except Exception as exc:  # noqa: BLE001
+            await message.answer(f"Не смог получить ссылку: {exc}")
+            return
+        await message.answer(
+            f"Ссылка в группу MAX:\n{link}" if link else "MAX не выдал ссылку.",
+            disable_web_page_preview=True,
+        )
+
+    async def _cmd_unmirror(self, message: Message) -> None:
+        if not await self._guard(message):
+            return
+        found = self._mirror_of(message.chat.id)
+        if found is None:
+            await message.answer("Эта группа и так не связана с MAX.")
+            return
+        account, max_chat_id = found
+        account.storage.remove_mirror(message.chat.id)
+        log.info("зеркало: TG %s отвязана от MAX %s", message.chat.id, max_chat_id)
+        await message.answer("Связь с MAX разорвана. Группа в MAX осталась, просто больше не зеркалится.")
+
+    # ------------------------------------------------------------- TG -> MAX
+    async def _on_mirror_message(self, message: Message) -> None:
+        found = self._mirror_of(message.chat.id)
+        if found is None:
+            return
+        account, max_chat_id = found
+        text = message.text or message.caption or ""
+        if message.text and message.text.startswith("/"):
+            return  # чужие/неизвестные команды в MAX не тащим
+        has_media = any(getattr(message, k) for k in MEDIA_FILTER_KINDS)
+        if not text and not has_media:
+            return  # служебное: вступил, вышел, закрепил…
+
+        is_owner = bool(message.from_user and self.accounts.is_owner(message.from_user.id))
+        body = max_text_from_tg(tg_author(message), text, is_owner=is_owner)
+        reply_to = ""
+        if message.reply_to_message is not None:
+            reply_to = account.storage.mirror_max_msg(message.chat.id, message.reply_to_message.message_id)
+
+        try:
+            if has_media:
+                data, filename, kind = await self._download_tg_media(message)
+                max_id = await account.router.mirror_send_media(
+                    max_chat_id, data, filename=filename, kind=kind, caption=body, reply_to=reply_to
+                )
+            else:
+                max_id = await account.router.mirror_send(max_chat_id, body, reply_to=reply_to)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("зеркало: не ушло в MAX")
+            try:
+                await message.reply(f"⚠️ В MAX не ушло: {exc}")
+            except TelegramBadRequest:
+                pass
+            return
+        account.storage.link_mirror_msg(max_chat_id, max_id, message.chat.id, message.message_id)
+
+    async def _download_tg_media(self, message: Message) -> tuple[bytes, str, str]:
+        if message.photo:
+            file_id, filename, kind = message.photo[-1].file_id, "image.jpg", "photo"
+        elif message.video:
+            file_id, filename, kind = message.video.file_id, message.video.file_name or "video.mp4", "video"
+        elif message.voice:
+            file_id, filename, kind = message.voice.file_id, "voice.ogg", "file"
+        elif message.audio:
+            file_id, filename, kind = message.audio.file_id, message.audio.file_name or "audio.mp3", "file"
+        else:
+            file_id = message.document.file_id
+            filename, kind = message.document.file_name or "file.bin", "file"
+        info = await self.bot.get_file(file_id)
+        buffer = await self.bot.download_file(info.file_path)
+        return buffer.read(), filename, kind
+
+    # ------------------------------------------------------------- MAX -> TG
+    async def deliver_mirror(self, account: "Account", message: MaxMessage, tg_chat_id: int) -> int | None:
+        who = message.sender_name or ("Я" if message.outgoing else "Кто-то")
+        header = f"<b>{html.escape(who)}</b> · MAX"
+        reply_id = 0
+        if message.reply_to:
+            reply_id = account.storage.mirror_tg_msg(message.chat_id, message.reply_to)
+        reply = ReplyParameters(message_id=reply_id, allow_sending_without_reply=True) if reply_id else None
+
+        def compose(with_attachments: bool) -> str:
+            rendered = self._render(message, Verdict(), with_attachments=with_attachments)
+            rest = rendered.split("\n", 1)[1] if "\n" in rendered else ""
+            return f"{header}\n{rest}" if rest else header
+
+        if (
+            message.attachments
+            and account.transport.supports_media
+            and message.attachments[0].kind not in INLINE_KINDS
+        ):
+            sent_id = await self._deliver_media(
+                account, message, tg_chat_id, None, compose(False), None, reply=reply
+            )
+            if sent_id is not None:
+                return sent_id
+        sent = await self.bot.send_message(
+            chat_id=tg_chat_id,
+            text=compose(True),
+            parse_mode="HTML",
+            reply_parameters=reply,
+            disable_web_page_preview=True,
+        )
+        return sent.message_id

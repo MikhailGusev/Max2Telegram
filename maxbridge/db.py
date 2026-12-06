@@ -82,6 +82,24 @@ CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+-- зеркальные группы: TG-группа <-> группа MAX, все видят всех
+CREATE TABLE IF NOT EXISTS mirrors (
+    tg_chat_id  INTEGER PRIMARY KEY,
+    max_chat_id INTEGER NOT NULL UNIQUE,
+    title       TEXT NOT NULL DEFAULT '',
+    created_at  INTEGER NOT NULL
+);
+-- соответствие сообщений в зеркале — чтобы ответы оставались ответами
+CREATE TABLE IF NOT EXISTS mirror_msgs (
+    max_chat_id INTEGER NOT NULL,
+    max_msg_id  TEXT NOT NULL,
+    tg_chat_id  INTEGER NOT NULL,
+    tg_msg_id   INTEGER NOT NULL,
+    ts          INTEGER NOT NULL,
+    PRIMARY KEY (max_chat_id, max_msg_id)
+);
+CREATE INDEX IF NOT EXISTS idx_mirror_msgs_tg ON mirror_msgs (tg_chat_id, tg_msg_id);
 """
 
 
@@ -405,6 +423,65 @@ class Storage:
                 (key, value),
             )
             self._db.commit()
+
+    # ------------------------------------------------------------- зеркала
+    def add_mirror(self, tg_chat_id: int, max_chat_id: int, title: str = "") -> None:
+        with self._lock:
+            self._db.execute(
+                "DELETE FROM mirrors WHERE tg_chat_id = ? OR max_chat_id = ?",
+                (tg_chat_id, max_chat_id),
+            )
+            self._db.execute(
+                "INSERT INTO mirrors (tg_chat_id, max_chat_id, title, created_at) VALUES (?, ?, ?, ?)",
+                (tg_chat_id, max_chat_id, title, int(time.time())),
+            )
+            self._db.commit()
+
+    def remove_mirror(self, tg_chat_id: int) -> bool:
+        with self._lock:
+            cur = self._db.execute("DELETE FROM mirrors WHERE tg_chat_id = ?", (tg_chat_id,))
+            self._db.commit()
+            return cur.rowcount > 0
+
+    def mirror_by_tg(self, tg_chat_id: int) -> sqlite3.Row | None:
+        with self._lock:
+            return self._db.execute(
+                "SELECT * FROM mirrors WHERE tg_chat_id = ?", (tg_chat_id,)
+            ).fetchone()
+
+    def mirror_by_max(self, max_chat_id: int) -> sqlite3.Row | None:
+        with self._lock:
+            return self._db.execute(
+                "SELECT * FROM mirrors WHERE max_chat_id = ?", (max_chat_id,)
+            ).fetchone()
+
+    def link_mirror_msg(
+        self, max_chat_id: int, max_msg_id: str, tg_chat_id: int, tg_msg_id: int
+    ) -> None:
+        if not max_msg_id or not tg_msg_id:
+            return
+        with self._lock:
+            self._db.execute(
+                "INSERT OR REPLACE INTO mirror_msgs VALUES (?, ?, ?, ?, ?)",
+                (max_chat_id, str(max_msg_id), tg_chat_id, tg_msg_id, int(time.time())),
+            )
+            self._db.commit()
+
+    def mirror_max_msg(self, tg_chat_id: int, tg_msg_id: int) -> str:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT max_msg_id FROM mirror_msgs WHERE tg_chat_id = ? AND tg_msg_id = ?",
+                (tg_chat_id, tg_msg_id),
+            ).fetchone()
+        return str(row["max_msg_id"]) if row else ""
+
+    def mirror_tg_msg(self, max_chat_id: int, max_msg_id: str) -> int:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT tg_msg_id FROM mirror_msgs WHERE max_chat_id = ? AND max_msg_id = ?",
+                (max_chat_id, str(max_msg_id)),
+            ).fetchone()
+        return int(row["tg_msg_id"]) if row else 0
 
     def executemany(self, sql: str, rows: Iterable[tuple[Any, ...]]) -> None:
         with self._lock:

@@ -45,6 +45,7 @@ from ..core.licensing import License
 from ..core.rules import Verdict
 from ..core.transcribe import Transcriber
 from ..models import INLINE_KINDS, MaxMessage
+from .mirror import MirrorMixin
 
 log = logging.getLogger("maxbridge.telegram")
 
@@ -85,8 +86,11 @@ class AccountSink:
     async def deliver(self, message: MaxMessage, verdict: Verdict) -> int | None:
         return await self.bridge.deliver(self.account, message, verdict)
 
+    async def deliver_mirror(self, message: MaxMessage, tg_chat_id: int) -> int | None:
+        return await self.bridge.deliver_mirror(self.account, message, tg_chat_id)
 
-class TelegramBridge:
+
+class TelegramBridge(MirrorMixin):
     def __init__(
         self,
         config: Config,
@@ -297,6 +301,8 @@ class TelegramBridge:
         thread_id: int | None,
         caption: str,
         keyboard: InlineKeyboardMarkup | None,
+        *,
+        reply: Any = None,
     ) -> int | None:
         """Перекладывает вложение из MAX в Telegram настоящим файлом.
 
@@ -338,6 +344,8 @@ class TelegramBridge:
             "parse_mode": "HTML",
             "reply_markup": keyboard,
         }
+        if reply is not None:
+            common["reply_parameters"] = reply
 
         try:
             if attachment.kind == "photo":
@@ -729,6 +737,12 @@ class TelegramBridge:
         dp.message.register(self._cmd_clients, Command("clients"))
         dp.message.register(self._cmd_registration, Command("registration"))
         dp.message.register(self._cmd_help, Command("help"))
+        dp.message.register(self._cmd_mirror_new, Command("mirror_new"))
+        dp.message.register(self._cmd_mirror_link, Command("mirror_link"))
+        dp.message.register(self._cmd_unmirror, Command("unmirror"))
+        dp.message.register(self._cmd_mirror, Command("mirror"))
+        # зеркальные группы — раньше тем и лички: там обычные люди, не владелец
+        dp.message.register(self._on_mirror_message, self.is_mirror_chat)
         dp.message.register(self._on_topic_reply, F.message_thread_id.is_not(None), F.text)
         dp.message.register(
             self._on_topic_media,
@@ -938,6 +952,10 @@ class TelegramBridge:
             "/rules, /rmrule N — список и удаление правил\n"
             "/autoreply текст — автоответ в текущей теме\n"
             "/cleanup — темы без переписки (now — удалить сразу)\n"
+            "<b>Зеркальная группа</b> (команды внутри TG-группы):\n"
+            "/mirror_new название — создать группу в MAX и связать\n"
+            "/mirror имя — связать с существующей группой MAX\n"
+            "/mirror_link — ссылка-приглашение в MAX, /unmirror — отвязать\n"
             "/premium — оформить подписку\n"
             "/license — что включено в этой установке"
             f"{owner}",

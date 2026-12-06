@@ -537,6 +537,40 @@ class MaxWSClient:
             Op.SEND_MESSAGE, {"chatId": int(chat_id), "message": message, "notify": notify}
         )
 
+    async def create_chat(self, title: str, user_ids: list[int] | None = None) -> dict[str, Any]:
+        """Создаёт группу (как кнопка «Новая группа» в web.max.ru). Возвращает chat."""
+        response = await self.invoke(
+            Op.SEND_MESSAGE,
+            {
+                "message": {
+                    "cid": random.randint(1_750_000_000_000, 2_000_000_000_000),
+                    "attaches": [
+                        {
+                            "_type": "CONTROL",
+                            "event": "new",
+                            "chatType": "CHAT",
+                            "title": title,
+                            "userIds": [int(u) for u in (user_ids or [])],
+                        }
+                    ],
+                },
+                "notify": True,
+            },
+        )
+        chat = (response.get("payload") or {}).get("chat")
+        if not isinstance(chat, dict) or not chat.get("id"):
+            raise MaxProtocolError("MAX не вернул созданную группу")
+        return chat
+
+    async def invite_link(self, chat_id: int, *, new: bool = False) -> str:
+        """Ссылка-приглашение в группу. new=True — выпустить новую (старая сгорит)."""
+        payload: dict[str, Any] = {"chatId": int(chat_id)}
+        if new:
+            payload["revokePrivateLink"] = True
+        response = await self.invoke(Op.CHAT_UPDATE, payload)
+        chat = (response.get("payload") or {}).get("chat") or {}
+        return str(chat.get("link") or "")
+
     async def edit_message(self, chat_id: int, message_id: str, text: str) -> dict[str, Any]:
         return await self.invoke(
             Op.EDIT_MESSAGE,

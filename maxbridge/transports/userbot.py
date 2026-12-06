@@ -578,6 +578,26 @@ class UserbotTransport(MaxTransport):
         message = (response.get("payload") or {}).get("message") or {}
         return str(message.get("id") or "")
 
+    def chat_kind(self, chat_id: int) -> str:
+        return self._kinds.get(chat_id, "")
+
+    async def create_group(self, title: str) -> tuple[int, str]:
+        """Создаёт группу MAX от имени владельца. Возвращает (chat_id, ссылка)."""
+        chat = await self.client.create_chat(title)
+        chat_id = int(chat["id"])
+        self._titles[chat_id] = str(chat.get("title") or title)
+        self._kinds[chat_id] = "chat"
+        link = str(chat.get("link") or "")
+        if not link:
+            try:
+                link = await self.client.invite_link(chat_id, new=True)
+            except Exception as exc:  # noqa: BLE001 - группа уже есть, ссылку можно взять позже
+                log.warning("группа %s создана, но ссылку не получил: %s", chat_id, exc)
+        return chat_id, link
+
+    async def invite_link(self, chat_id: int, *, new: bool = False) -> str:
+        return await self.client.invite_link(chat_id, new=new)
+
     async def mark_read(self, chat_id: int, message_id: str) -> None:
         await self.client.mark_read(chat_id, message_id)
 

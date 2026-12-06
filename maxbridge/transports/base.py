@@ -80,6 +80,17 @@ class MaxTransport(abc.ABC):
         """Известное имя чата (может быть пустым — тогда роутер возьмёт из БД)."""
         return ""
 
+    def chat_kind(self, chat_id: int) -> str:
+        """dialog | chat | channel, если известно; иначе пусто."""
+        return ""
+
+    async def create_group(self, title: str) -> tuple[int, str]:
+        """Создать группу в MAX (умеет только userbot)."""
+        raise NotImplementedError("этот транспорт MAX не умеет создавать группы")
+
+    async def invite_link(self, chat_id: int, *, new: bool = False) -> str:
+        raise NotImplementedError("этот транспорт MAX не умеет выдавать ссылки")
+
     async def resolve_title(self, chat_id: int, kind: str = "dialog") -> str:
         """Имя чата с попыткой спросить его у MAX, если локально неизвестно."""
         return self.chat_title(chat_id)

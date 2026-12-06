@@ -35,6 +35,7 @@ class Op(IntEnum):
     CHAT_HISTORY = 49        # получить сообщения чата
     CHAT_MARK = 50           # READ_MESSAGE / SET_AS_UNREAD
     PIN_MESSAGE = 55
+    CHAT_UPDATE = 55         # правка чата: ссылка (revokePrivateLink), тема, владелец…
     JOIN_BY_LINK = 57
     GET_MEMBERS = 59         # список участников: {type:MEMBER, chatId, marker, count}
     LEAVE_CHAT = 75
