@@ -578,6 +578,10 @@ class UserbotTransport(MaxTransport):
         message = (response.get("payload") or {}).get("message") or {}
         return str(message.get("id") or "")
 
+    def my_name(self) -> str:
+        me = self.client.me_id
+        return self._names.get(me, "") or str(_extract_name(self.client.profile or {}) or "")
+
     def chat_kind(self, chat_id: int) -> str:
         return self._kinds.get(chat_id, "")
 

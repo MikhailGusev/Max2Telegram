@@ -198,3 +198,13 @@ def test_separate_mirror_bot(tmp_path: Path):
     assert "_on_mirror_message" not in _handler_names(split.dp), "личный бот зеркалом не занимается"
     assert {"_on_mirror_message", "_cmd_mirror_new", "_cmd_mirror_help"} <= _handler_names(split.mirror_dp)
     assert "_cmd_write" not in _handler_names(split.mirror_dp), "личные команды в групповом боте недоступны"
+
+
+async def test_owner_message_signed_with_real_name(setup):
+    router, _, sink = setup
+    router.transport.my_name = lambda: "Михаил Гусев"
+    m = msg("own-2", outgoing=True)
+    m.sender_name = ""
+    await router.handle_max_message(m)
+    await asyncio.sleep(0.1)
+    assert sink.mirror[0][0].sender_name == "Михаил Гусев"

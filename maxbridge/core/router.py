@@ -145,6 +145,9 @@ class Router:
         либо владелец написал прямо в MAX (его показываем в TG).
         """
         message.chat_title = message.chat_title or self.transport.chat_title(message.chat_id)
+        if message.outgoing and not message.sender_name:
+            # в общей группе «Я» непонятно — подписываем настоящим именем
+            message.sender_name = self.transport.my_name()
         self.storage.save_message(message)
         if self.telegram is None:
             return

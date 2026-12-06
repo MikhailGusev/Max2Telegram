@@ -80,6 +80,10 @@ class MaxTransport(abc.ABC):
         """Известное имя чата (может быть пустым — тогда роутер возьмёт из БД)."""
         return ""
 
+    def my_name(self) -> str:
+        """Имя владельца аккаунта MAX (для подписи его сообщений)."""
+        return ""
+
     def chat_kind(self, chat_id: int) -> str:
         """dialog | chat | channel, если известно; иначе пусто."""
         return ""
