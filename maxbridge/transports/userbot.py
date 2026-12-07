@@ -568,7 +568,18 @@ class UserbotTransport(MaxTransport):
         elif kind == "video":
             attach = await self.client.upload_video(chat_id, data, filename)
         else:
-            attach = await self.client.upload_file(chat_id, data, filename)
+            try:
+                attach = await self.client.upload_file(chat_id, data, filename)
+            except MaxProtocolError as exc:
+                if "HTTP 415" not in str(exc):
+                    raise
+                # MAX не принимает такой тип файла (например, .html) — кладём в
+                # zip под тем же именем, чтобы файл всё-таки дошёл
+                zipped, zip_name = _zip_one(data, filename)
+                log.info("MAX не принял %s (415) — отправляю архивом %s", filename, zip_name)
+                attach = await self.client.upload_file(chat_id, zipped, zip_name)
+                note = f"(MAX не принимает такие файлы — {filename} внутри архива)"
+                caption = f"{caption}\n{note}" if caption else note
 
         response = await self._send_with_reconnect(
             lambda: self.client.send_message(
@@ -663,6 +674,18 @@ def _default_name(kind: str) -> str:
         "audio": "audio.ogg",
         "sticker": "sticker.webp",
     }.get(kind, "file.bin")
+
+
+def _zip_one(data: bytes, filename: str) -> tuple[bytes, str]:
+    """Один файл -> zip в памяти. Имя архива: «имя_без_расширения.zip»."""
+    import io
+    import zipfile
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(filename, data)
+    stem = filename.rsplit(".", 1)[0] or "file"
+    return buffer.getvalue(), f"{stem}.zip"
 
 
 def _fmt_duration(ms: Any) -> str:

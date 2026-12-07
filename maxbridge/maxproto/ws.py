@@ -808,6 +808,23 @@ class MaxWSClient:
             except Exception:  # noqa: BLE001 - некоторые ответы приходят пустыми
                 return {}
 
+    async def _post_raw(self, url: str, data: bytes, filename: str, mimetype: str) -> None:
+        """Загрузка файла «сырым» телом — как web.max.ru для FILE (режим raw):
+        Content-Disposition с именем и Content-Range на весь файл."""
+        from urllib.parse import quote
+
+        session = await self._http_session()
+        size = len(data)
+        headers = {
+            "Origin": WEB_ORIGIN,
+            "Content-Type": mimetype,
+            "Content-Disposition": f"attachment; filename={quote(filename)}",
+            "Content-Range": f"bytes 0-{max(size - 1, 0)}/{size}",
+        }
+        async with session.post(url, data=data, headers=headers) as response:
+            if response.status >= 400:
+                raise MaxProtocolError(f"загрузка не удалась: HTTP {response.status}")
+
     async def upload_photo(self, chat_id: int, data: bytes, filename: str = "image.jpg") -> dict[str, Any]:
         payload = await self._open_upload(chat_id, "PHOTO", Op.UPLOAD_PHOTO)
         url = str(payload.get("url") or "")
@@ -832,7 +849,15 @@ class MaxWSClient:
         waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         self._upload_waiters[str(file_id)] = waiter
         try:
-            await self._post_file(url, data, filename, "application/octet-stream")
+            try:
+                await self._post_file(url, data, filename, "application/octet-stream")
+            except MaxProtocolError as exc:
+                if "HTTP 415" not in str(exc):
+                    raise
+                # форму с таким типом файла (например, .html) сервер не берёт —
+                # пробуем как web.max.ru: «сырым» телом с Content-Disposition
+                log.info("форма не прошла (%s) — пробую raw-загрузкой", exc)
+                await self._post_raw(url, data, filename, "application/octet-stream")
             # MAX подтверждает обработку отдельным событием; без него вложение
             # уйдёт «битым», поэтому ждём, но не вечно
             await asyncio.wait_for(waiter, timeout=120)
