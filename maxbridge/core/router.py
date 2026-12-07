@@ -41,6 +41,10 @@ class TelegramSink(Protocol):
 
     async def deliver_mirror(self, message: MaxMessage, tg_chat_id: int) -> int | None: ...
 
+    async def deliver_copy(
+        self, message: MaxMessage, data: bytes | None = None, filename: str = ""
+    ) -> int | None: ...
+
 
 class Router:
     def __init__(
@@ -219,13 +223,20 @@ class Router:
                 chat_id, data, filename=filename, kind=kind, caption=caption, reply_to=reply_to
             )
             self.remember_mirror_sent(chat_id, message_id)
-            label = f"📎 {filename}"
-            await self._sent_to_inbox(chat_id, message_id, f"{caption}\n{label}" if caption else label)
+            await self._sent_to_inbox(chat_id, message_id, caption, data=data, filename=filename)
             return message_id
         finally:
             self._mirror_inflight[chat_id] -= 1
 
-    async def _sent_to_inbox(self, chat_id: int, message_id: str, text: str) -> None:
+    async def _sent_to_inbox(
+        self,
+        chat_id: int,
+        message_id: str,
+        text: str,
+        *,
+        data: bytes | None = None,
+        filename: str = "",
+    ) -> None:
         """То, что мост положил в MAX-группу из Telegram, — в личный форум,
         ровно в том виде, как это видят в MAX (для контроля)."""
         mirror = self.storage.mirror_by_max(chat_id)
@@ -242,7 +253,8 @@ class Router:
             chat_kind="chat",
         )
         try:
-            await self.telegram.deliver(copy, Verdict())
+            # сам файл (а не строка «📎 имя») с отметкой, что он ушёл в MAX
+            await self.telegram.deliver_copy(copy, data, filename)
         except Exception:  # noqa: BLE001
             log.exception("зеркало: копия отправленного в личный форум не ушла")
 

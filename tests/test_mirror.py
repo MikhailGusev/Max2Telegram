@@ -23,6 +23,7 @@ class MirrorSink:
     def __init__(self) -> None:
         self.forum: list[MaxMessage] = []
         self.mirror: list[tuple[MaxMessage, int]] = []
+        self.files: list[tuple[str, bytes | None]] = []
 
     async def deliver(self, message, verdict):  # noqa: ANN001
         self.forum.append(message)
@@ -31,6 +32,11 @@ class MirrorSink:
     async def deliver_mirror(self, message, tg_chat_id):  # noqa: ANN001
         self.mirror.append((message, tg_chat_id))
         return 9000 + len(self.mirror)
+
+    async def deliver_copy(self, message, data=None, filename=""):  # noqa: ANN001
+        self.forum.append(message)
+        self.files.append((filename, data))
+        return 1
 
 
 @pytest.fixture()
@@ -224,3 +230,10 @@ async def test_inbox_copy_when_enabled(setup):
     await asyncio.sleep(0.1)
     assert [m.text for m in sink.forum][-1] == "Иван (TG):\nпривет"
     assert len(sink.forum) == 2 and len(sink.mirror) == 2
+
+
+async def test_inbox_copy_of_file_is_real_file(setup):
+    router, storage, sink = setup
+    storage.set_mirror_inbox(TG, True)
+    await router.mirror_send_media(MAX, b"%PDF-1", filename="Лекция_1.pdf", kind="file", caption="")
+    assert sink.files == [("Лекция_1.pdf", b"%PDF-1")]

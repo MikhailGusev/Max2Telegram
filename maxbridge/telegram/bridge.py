@@ -89,6 +89,11 @@ class AccountSink:
     async def deliver_mirror(self, message: MaxMessage, tg_chat_id: int) -> int | None:
         return await self.bridge.deliver_mirror(self.account, message, tg_chat_id)
 
+    async def deliver_copy(
+        self, message: MaxMessage, data: bytes | None = None, filename: str = ""
+    ) -> int | None:
+        return await self.bridge.deliver_copy(self.account, message, data, filename)
+
 
 class TelegramBridge(MirrorMixin):
     def __init__(
@@ -222,6 +227,42 @@ class TelegramBridge(MirrorMixin):
         return sent.message_id
 
     # ------------------------------------------------------- авто-прочтение
+    async def deliver_copy(
+        self,
+        account: Account,
+        message: MaxMessage,
+        data: bytes | None = None,
+        filename: str = "",
+    ) -> int | None:
+        """Копия того, что мост сам отправил в MAX (зеркало), — в личный форум.
+
+        Файл приходит файлом, с отметкой «✅ в MAX»: видно, что ушло и как.
+        """
+        forum = bool(account.forum_chat_id)
+        if forum:
+            target, thread_id = account.forum_chat_id, await self._ensure_topic(account, message)
+        else:
+            target, thread_id = account.owner_id, None
+        text = self._render(message, Verdict(), flat=not forum, with_attachments=False)
+        mark = "✅ <i>в MAX</i>"
+        if data is None:
+            sent = await self.bot.send_message(
+                chat_id=target, message_thread_id=thread_id, text=f"{text}\n{mark}",
+                parse_mode="HTML", disable_web_page_preview=True,
+            )
+            return sent.message_id
+        caption = f"{text}\n{mark}"
+        if len(caption) > 1024:
+            caption = caption[:1000] + "…\n" + mark
+        sent = await self.bot.send_document(
+            chat_id=target,
+            message_thread_id=thread_id,
+            document=BufferedInputFile(data, filename=filename or "file.bin"),
+            caption=caption,
+            parse_mode="HTML",
+        )
+        return sent.message_id
+
     def _maybe_schedule_auto_read(
         self, account: Account, message: MaxMessage, tg_target: int, tg_msg: int
     ) -> None:
