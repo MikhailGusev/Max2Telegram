@@ -568,15 +568,20 @@ class UserbotTransport(MaxTransport):
         elif kind == "video":
             attach = await self.client.upload_video(chat_id, data, filename)
         else:
-            try:
-                attach = await self.client.upload_file(chat_id, data, filename)
-            except MaxProtocolError as exc:
-                if "HTTP 415" not in str(exc):
-                    raise
-                # MAX не принимает такой тип файла (например, .html) — кладём в
-                # zip под тем же именем, чтобы файл всё-таки дошёл
+            # MAX отвергает загрузку по расширению (.html — проверено вживую
+            # 8.12.2026: ни формой, ни raw, ни с text/html). Такие сразу в zip;
+            # остальные — пробуем как есть, а на отказ 415 тоже отвечаем zip
+            zip_it = filename.lower().endswith(BLOCKED_EXTENSIONS)
+            if not zip_it:
+                try:
+                    attach = await self.client.upload_file(chat_id, data, filename)
+                except MaxProtocolError as exc:
+                    if "HTTP 415" not in str(exc):
+                        raise
+                    log.info("MAX не принял %s (415) — отправлю архивом", filename)
+                    zip_it = True
+            if zip_it:
                 zipped, zip_name = _zip_one(data, filename)
-                log.info("MAX не принял %s (415) — отправляю архивом %s", filename, zip_name)
                 attach = await self.client.upload_file(chat_id, zipped, zip_name)
                 note = f"(MAX не принимает такие файлы — {filename} внутри архива)"
                 caption = f"{caption}\n{note}" if caption else note
@@ -674,6 +679,10 @@ def _default_name(kind: str) -> str:
         "audio": "audio.ogg",
         "sticker": "sticker.webp",
     }.get(kind, "file.bin")
+
+
+#: расширения, которые MAX не принимает к загрузке (HTTP 415) — шлём в zip
+BLOCKED_EXTENSIONS = (".html", ".htm")
 
 
 def _zip_one(data: bytes, filename: str) -> tuple[bytes, str]:
