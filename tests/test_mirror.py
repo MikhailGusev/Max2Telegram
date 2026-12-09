@@ -100,7 +100,11 @@ def test_storage_links_both_ways(tmp_path: Path):
 
 
 def test_tg_text_format():
-    assert max_text_from_tg("Иван Петров", "привет", is_owner=False) == "Иван Петров (TG):\nпривет"
+    assert max_text_from_tg("Иван Петров", "привет", is_owner=False) == "Иван Петров (TG)\nпривет"
+    from maxbridge.telegram.mirror import author_bold
+    assert author_bold("Иван Петров", is_owner=False) == 11
+    assert author_bold("Seva 😀", is_owner=False) == 7, "эмодзи — две единицы UTF-16, как в MAX"
+    assert author_bold("Михаил", is_owner=True) == 0
     assert max_text_from_tg("Михаил", "привет", is_owner=True) == "привет"
     user = SimpleNamespace(full_name="Иван Петров", username="ivan")
     assert tg_author(SimpleNamespace(from_user=user, sender_chat=None)) == "Иван Петров"
@@ -159,8 +163,8 @@ async def test_tg_to_max_prefix_and_reply(tmp_path: Path):
     account.storage.link_mirror_msg(MAX, "max-orig", TG, 55)
     calls = []
 
-    async def mirror_send(chat_id, text, *, reply_to=""):  # noqa: ANN001
-        calls.append((chat_id, text, reply_to))
+    async def mirror_send(chat_id, text, *, reply_to="", author="", bold=0):  # noqa: ANN001
+        calls.append((chat_id, text, reply_to, author, bold))
         return "max-new"
 
     account.router.mirror_send = mirror_send
@@ -170,8 +174,8 @@ async def test_tg_to_max_prefix_and_reply(tmp_path: Path):
     await bridge._on_mirror_message(_tg_message("и от меня", user_id=111, name="Михаил"))  # владелец
     await bridge._on_mirror_message(_tg_message("/start", user_id=222, name="Иван Петров"))
     assert calls == [
-        (MAX, "Иван Петров (TG):\nпривет всем", "max-orig"),
-        (MAX, "и от меня", ""),
+        (MAX, "Иван Петров (TG)\nпривет всем", "max-orig", "Иван Петров", 11),
+        (MAX, "и от меня", "", "", 0),
     ]
     assert account.storage.mirror_max_msg(TG, 77) == "max-new"
 
@@ -276,3 +280,12 @@ async def test_mirror_send_is_not_echoed_back(setup):
     sink.deliver_mirror = deliver_mirror
     await router.mirror_send(MAX, "Иван (TG):\nпривет")
     assert calls == [], "пришло из TG — назад в TG не шлём"
+
+
+async def test_inbox_copy_shows_real_author(setup):
+    router, storage, sink = setup
+    storage.set_mirror_inbox(TG, True)
+    router.transport.my_name = lambda: "Михаил"
+    await router.mirror_send(MAX, "Seva Tim (TG)\nНе смог создать группу", author="Seva Tim", bold=8)
+    copy = sink.forum[-1]
+    assert copy.sender_name == "Seva Tim (TG)" and copy.text == "Не смог создать группу"

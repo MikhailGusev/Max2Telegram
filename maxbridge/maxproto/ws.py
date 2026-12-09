@@ -535,11 +535,12 @@ class MaxWSClient:
         reply_to: str | None = None,
         notify: bool = True,
         attaches: list[dict[str, Any]] | None = None,
+        elements: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         message: dict[str, Any] = {
             "text": text,
             "cid": random.randint(1_750_000_000_000, 2_000_000_000_000),
-            "elements": [],
+            "elements": elements or [],
             "attaches": attaches or [],
         }
         if reply_to:

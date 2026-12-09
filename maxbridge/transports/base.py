@@ -42,8 +42,9 @@ class MaxTransport(abc.ABC):
         """Закрывает соединения."""
 
     @abc.abstractmethod
-    async def send(self, chat_id: int, text: str, *, reply_to: str = "") -> str:
-        """Отправляет текст в чат MAX. Возвращает id отправленного сообщения."""
+    async def send(self, chat_id: int, text: str, *, reply_to: str = "", bold: int = 0) -> str:
+        """Отправляет текст в чат MAX. Возвращает id отправленного сообщения.
+        bold — сколько первых символов выделить жирным (если транспорт умеет)."""
 
     #: умеет ли транспорт перекладывать файлы в обе стороны
     supports_media: bool = False
@@ -61,6 +62,7 @@ class MaxTransport(abc.ABC):
         kind: str = "file",
         caption: str = "",
         reply_to: str = "",
+        bold: int = 0,
     ) -> str:
         """Отправляет файл в чат MAX. kind: photo | video | file."""
         raise NotImplementedError("этот транспорт не умеет отправлять файлы")

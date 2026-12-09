@@ -480,10 +480,23 @@ class UserbotTransport(MaxTransport):
             "сбой на стороне MAX или бан IP/устройства)"
         )
 
-    async def send(self, chat_id: int, text: str, *, reply_to: str = "") -> str:
-        response = await self._send_with_reconnect(
-            lambda: self.client.send_message(chat_id, text, reply_to=reply_to or None)
-        )
+    async def send(self, chat_id: int, text: str, *, reply_to: str = "", bold: int = 0) -> str:
+        """bold — сколько первых символов (в UTF-16, как считает MAX) сделать жирными."""
+        elements = _bold_elements(bold)
+        try:
+            response = await self._send_with_reconnect(
+                lambda: self.client.send_message(
+                    chat_id, text, reply_to=reply_to or None, elements=elements
+                )
+            )
+        except MaxProtocolError as exc:
+            if not elements or "proto." not in str(exc):
+                raise
+            # форматирование MAX не принял — главное, чтобы текст дошёл
+            log.warning("MAX не принял жирный шрифт (%s) — отправляю без него", exc)
+            response = await self._send_with_reconnect(
+                lambda: self.client.send_message(chat_id, text, reply_to=reply_to or None)
+            )
         payload = response.get("payload") or {}
         message = payload.get("message") or {}
         return str(message.get("id") or "")
@@ -562,6 +575,7 @@ class UserbotTransport(MaxTransport):
         kind: str = "file",
         caption: str = "",
         reply_to: str = "",
+        bold: int = 0,
     ) -> str:
         if kind == "photo":
             attach = await self.client.upload_photo(chat_id, data, filename)
@@ -586,11 +600,22 @@ class UserbotTransport(MaxTransport):
                 note = f"(MAX не принимает такие файлы — {filename} внутри архива)"
                 caption = f"{caption}\n{note}" if caption else note
 
-        response = await self._send_with_reconnect(
-            lambda: self.client.send_message(
-                chat_id, caption, reply_to=reply_to or None, attaches=[attach]
+        try:
+            response = await self._send_with_reconnect(
+                lambda: self.client.send_message(
+                    chat_id, caption, reply_to=reply_to or None, attaches=[attach],
+                    elements=_bold_elements(bold),
+                )
             )
-        )
+        except MaxProtocolError as exc:
+            if not bold or "proto." not in str(exc):
+                raise
+            log.warning("MAX не принял жирный шрифт (%s) — отправляю без него", exc)
+            response = await self._send_with_reconnect(
+                lambda: self.client.send_message(
+                    chat_id, caption, reply_to=reply_to or None, attaches=[attach]
+                )
+            )
         message = (response.get("payload") or {}).get("message") or {}
         return str(message.get("id") or "")
 
@@ -679,6 +704,17 @@ def _default_name(kind: str) -> str:
         "audio": "audio.ogg",
         "sticker": "sticker.webp",
     }.get(kind, "file.bin")
+
+
+def utf16_len(text: str) -> int:
+    """Длина строки так, как её считает MAX (JS): в единицах UTF-16."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _bold_elements(length: int) -> list[dict[str, Any]] | None:
+    if length <= 0:
+        return None
+    return [{"type": "STRONG", "from": 0, "length": int(length)}]
 
 
 #: расширения, которые MAX не принимает к загрузке (HTTP 415) — шлём в zip

@@ -35,7 +35,7 @@ class FakeTransport(MaxTransport):
 
     async def stop(self) -> None: ...
 
-    async def send(self, chat_id: int, text: str, *, reply_to: str = "") -> str:
+    async def send(self, chat_id: int, text: str, *, reply_to: str = "", bold: int = 0) -> str:
         self.sent.append((chat_id, text, reply_to))
         return f"sent-{len(self.sent)}"
 
@@ -48,6 +48,7 @@ class FakeTransport(MaxTransport):
         kind: str = "file",
         caption: str = "",
         reply_to: str = "",
+        bold: int = 0,
     ) -> str:
         self.media.append((chat_id, len(data), filename, kind))
         return f"media-{len(self.media)}"

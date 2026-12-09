@@ -102,7 +102,7 @@ class BotApiTransport(MaxTransport):
         )
 
     # ---------------------------------------------------------------- методы
-    async def send(self, chat_id: int, text: str, *, reply_to: str = "") -> str:
+    async def send(self, chat_id: int, text: str, *, reply_to: str = "", bold: int = 0) -> str:
         payload: dict[str, Any] = {"text": text}
         if reply_to:
             payload["link"] = {"type": "reply", "mid": reply_to}

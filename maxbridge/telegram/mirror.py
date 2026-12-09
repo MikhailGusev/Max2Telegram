@@ -54,11 +54,17 @@ def tg_author(message: Message) -> str:
 
 
 def max_text_from_tg(author: str, text: str, *, is_owner: bool) -> str:
-    """Как сообщение из Telegram выглядит в MAX."""
+    """Как сообщение из Telegram выглядит в MAX: первая строка — автор (в MAX
+    имя выделяется жирным, см. author_bold), дальше текст."""
     text = text.strip()
     if is_owner:
         return text
-    return f"{author} (TG):\n{text}" if text else f"{author} (TG)"
+    return f"{author} (TG)\n{text}" if text else f"{author} (TG)"
+
+
+def author_bold(author: str, *, is_owner: bool) -> int:
+    """Сколько первых символов (UTF-16, как считает MAX) сделать жирными."""
+    return 0 if is_owner else len(author.encode("utf-16-le")) // 2
 
 
 class MirrorMixin:
@@ -270,7 +276,9 @@ class MirrorMixin:
             return  # служебное: вступил, вышел, закрепил…
 
         is_owner = bool(message.from_user and self.accounts.is_owner(message.from_user.id))
-        body = max_text_from_tg(tg_author(message), text, is_owner=is_owner)
+        author = tg_author(message)
+        body = max_text_from_tg(author, text, is_owner=is_owner)
+        who = {} if is_owner else {"author": author, "bold": author_bold(author, is_owner=False)}
         reply_to = ""
         if message.reply_to_message is not None:
             reply_to = account.storage.mirror_max_msg(message.chat.id, message.reply_to_message.message_id)
@@ -279,10 +287,11 @@ class MirrorMixin:
             if has_media:
                 data, filename, kind = await self._download_tg_media(message)
                 max_id = await account.router.mirror_send_media(
-                    max_chat_id, data, filename=filename, kind=kind, caption=body, reply_to=reply_to
+                    max_chat_id, data, filename=filename, kind=kind, caption=body, reply_to=reply_to,
+                    **who,
                 )
             else:
-                max_id = await account.router.mirror_send(max_chat_id, body, reply_to=reply_to)
+                max_id = await account.router.mirror_send(max_chat_id, body, reply_to=reply_to, **who)
         except Exception as exc:  # noqa: BLE001
             log.exception("зеркало: не ушло в MAX")
             try:

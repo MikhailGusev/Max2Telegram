@@ -25,7 +25,7 @@ def _transport(blocked=(".html", ".xyz")):
             raise MaxProtocolError("загрузка не удалась: HTTP 415")
         return {"_type": "FILE", "fileId": 1}
 
-    async def send_message(chat_id, text, *, reply_to=None, attaches=None):  # noqa: ANN001
+    async def send_message(chat_id, text, *, reply_to=None, attaches=None, elements=None):  # noqa: ANN001
         sent.append((text, attaches))
         return {"payload": {"message": {"id": 99}}}
 

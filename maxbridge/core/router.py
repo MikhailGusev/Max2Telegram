@@ -204,29 +204,45 @@ class Router:
             self.storage.link_mirror_msg(message.chat_id, str(message.message_id), tg_chat_id, tg_id)
 
     async def mirror_send(
-        self, chat_id: int, text: str, *, reply_to: str = ""
+        self, chat_id: int, text: str, *, reply_to: str = "", author: str = "", bold: int = 0
     ) -> str:
-        """Текст из зеркальной TG-группы -> в группу MAX (эхо не вернётся)."""
+        """Текст из зеркальной TG-группы -> в группу MAX (эхо не вернётся).
+
+        author — кто написал в TG (для копии в личном форуме), bold — сколько
+        первых символов выделить жирным в MAX (имя автора)."""
         self._mirror_inflight[chat_id] = self._mirror_inflight.get(chat_id, 0) + 1
         try:
-            message_id = await self.send_to_max(chat_id, text, reply_to=reply_to, mirror_out=False)
+            message_id = await self.send_to_max(
+                chat_id, text, reply_to=reply_to, mirror_out=False, bold=bold
+            )
             self.remember_mirror_sent(chat_id, message_id)
-            await self._sent_to_inbox(chat_id, message_id, text)
+            await self._sent_to_inbox(chat_id, message_id, text, author=author)
             return message_id
         finally:
             self._mirror_inflight[chat_id] -= 1
 
     async def mirror_send_media(
-        self, chat_id: int, data: bytes, *, filename: str, kind: str, caption: str, reply_to: str = ""
+        self,
+        chat_id: int,
+        data: bytes,
+        *,
+        filename: str,
+        kind: str,
+        caption: str,
+        reply_to: str = "",
+        author: str = "",
+        bold: int = 0,
     ) -> str:
         self._mirror_inflight[chat_id] = self._mirror_inflight.get(chat_id, 0) + 1
         try:
             message_id = await self.send_media_to_max(
                 chat_id, data, filename=filename, kind=kind, caption=caption, reply_to=reply_to,
-                mirror_out=False,
+                mirror_out=False, bold=bold,
             )
             self.remember_mirror_sent(chat_id, message_id)
-            await self._sent_to_inbox(chat_id, message_id, caption, data=data, filename=filename)
+            await self._sent_to_inbox(
+                chat_id, message_id, caption, data=data, filename=filename, author=author
+            )
             return message_id
         finally:
             self._mirror_inflight[chat_id] -= 1
@@ -239,6 +255,7 @@ class Router:
         *,
         data: bytes | None = None,
         filename: str = "",
+        author: str = "",
     ) -> None:
         """То, что мост положил в MAX-группу из Telegram, — в личный форум,
         ровно в том виде, как это видят в MAX (для контроля)."""
@@ -246,12 +263,20 @@ class Router:
         if mirror is None or not mirror["inbox"] or self.telegram is None:
             return
         self._seen.add((chat_id, str(message_id)))  # эхо этого сообщения уже не нужно
+        sender = self.transport.my_name() or "Я"
+        if author:
+            # копия от имени настоящего автора; строку-подпись «Имя (TG)» из
+            # текста убираем — она уже в заголовке
+            sender = f"{author} (TG)"
+            first, _, rest = text.partition("\n")
+            if first.startswith(author):
+                text = rest
         copy = MaxMessage(
             chat_id=chat_id,
             message_id=str(message_id),
             text=text,
             outgoing=True,
-            sender_name=self.transport.my_name() or "Я",
+            sender_name=sender,
             chat_title=self.transport.chat_title(chat_id) or str(mirror["title"] or ""),
             chat_kind="chat",
         )
@@ -345,7 +370,13 @@ class Router:
 
     # ------------------------------------------------------- Telegram -> MAX
     async def send_to_max(
-        self, chat_id: int, text: str, *, reply_to: str = "", mirror_out: bool = True
+        self,
+        chat_id: int,
+        text: str,
+        *,
+        reply_to: str = "",
+        mirror_out: bool = True,
+        bold: int = 0,
     ) -> str:
         """Отправляет ответ в MAX и фиксирует его в истории.
 
@@ -353,7 +384,8 @@ class Router:
         Эха от своей же сессии MAX не присылает, поэтому без этого то, что
         владелец пишет в группу из личного MaxBridge, в TG-группу не попадало.
         """
-        message_id = await self.transport.send(chat_id, text, reply_to=reply_to)
+        extra = {"bold": bold} if bold else {}
+        message_id = await self.transport.send(chat_id, text, reply_to=reply_to, **extra)
         if mirror_out:
             await self._echo_to_mirror(chat_id, message_id, text, reply_to=reply_to)
         self.storage.save_message(
@@ -378,10 +410,12 @@ class Router:
         caption: str = "",
         reply_to: str = "",
         mirror_out: bool = True,
+        bold: int = 0,
     ) -> str:
         """Отправляет файл в MAX и фиксирует его в истории."""
+        extra = {"bold": bold} if bold else {}
         message_id = await self.transport.send_media(
-            chat_id, data, filename=filename, kind=kind, caption=caption, reply_to=reply_to
+            chat_id, data, filename=filename, kind=kind, caption=caption, reply_to=reply_to, **extra
         )
         if mirror_out:
             await self._echo_to_mirror(
