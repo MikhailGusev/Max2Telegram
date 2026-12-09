@@ -86,8 +86,12 @@ class AccountSink:
     async def deliver(self, message: MaxMessage, verdict: Verdict) -> int | None:
         return await self.bridge.deliver(self.account, message, verdict)
 
-    async def deliver_mirror(self, message: MaxMessage, tg_chat_id: int) -> int | None:
-        return await self.bridge.deliver_mirror(self.account, message, tg_chat_id)
+    async def deliver_mirror(
+        self, message: MaxMessage, tg_chat_id: int, *, data: bytes | None = None, filename: str = ""
+    ) -> int | None:
+        return await self.bridge.deliver_mirror(
+            self.account, message, tg_chat_id, data=data, filename=filename
+        )
 
     async def deliver_copy(
         self, message: MaxMessage, data: bytes | None = None, filename: str = ""

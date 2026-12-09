@@ -237,3 +237,42 @@ async def test_inbox_copy_of_file_is_real_file(setup):
     storage.set_mirror_inbox(TG, True)
     await router.mirror_send_media(MAX, b"%PDF-1", filename="Лекция_1.pdf", kind="file", caption="")
     assert sink.files == [("Лекция_1.pdf", b"%PDF-1")]
+
+
+async def test_owner_reply_from_inbox_goes_to_tg_group(setup):
+    """Ответ владельца из темы личного MaxBridge -> в MAX и в TG-группу."""
+    router, storage, sink = setup
+    calls = []
+
+    async def deliver_mirror(message, tg_chat_id, *, data=None, filename=""):  # noqa: ANN001
+        calls.append((message.text, message.reply_to, tg_chat_id, data, filename))
+        return 777
+
+    sink.deliver_mirror = deliver_mirror
+    router.transport.my_name = lambda: "Михаил"
+    mid = await router.send_to_max(MAX, "Это не ошибка", reply_to="orig")
+    assert calls == [("Это не ошибка", "orig", TG, None, "")]
+    assert storage.mirror_tg_msg(MAX, mid) == 777
+    # эхо (если MAX его пришлёт) не задвоит
+    await router.handle_max_message(msg(mid, outgoing=True, text="Это не ошибка"))
+    await asyncio.sleep(0.1)
+    assert len(calls) == 1
+    # файл из лички — файлом
+    await router.send_media_to_max(MAX, b"img", filename="image.jpg", kind="photo", caption="см.")
+    assert calls[-1][3:] == (b"img", "image.jpg")
+    # обычный чат (не зеркало) — в TG-группу не дублируем
+    await router.send_to_max(999, "личное")
+    assert len(calls) == 2
+
+
+async def test_mirror_send_is_not_echoed_back(setup):
+    router, _, sink = setup
+    calls = []
+
+    async def deliver_mirror(message, tg_chat_id, *, data=None, filename=""):  # noqa: ANN001
+        calls.append(message.text)
+        return 1
+
+    sink.deliver_mirror = deliver_mirror
+    await router.mirror_send(MAX, "Иван (TG):\nпривет")
+    assert calls == [], "пришло из TG — назад в TG не шлём"

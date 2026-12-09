@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any
 from aiogram import Dispatcher
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
-from aiogram.types import Message, ReplyParameters
+from aiogram.types import BufferedInputFile, Message, ReplyParameters
 
 from ..core.rules import Verdict
 from ..models import INLINE_KINDS, MaxMessage
@@ -309,7 +309,17 @@ class MirrorMixin:
         return buffer.read(), filename, kind
 
     # ------------------------------------------------------------- MAX -> TG
-    async def deliver_mirror(self, account: "Account", message: MaxMessage, tg_chat_id: int) -> int | None:
+    async def deliver_mirror(
+        self,
+        account: "Account",
+        message: MaxMessage,
+        tg_chat_id: int,
+        *,
+        data: bytes | None = None,
+        filename: str = "",
+    ) -> int | None:
+        """MAX -> TG-группа. data/filename — файл уже на руках (владелец отправил
+        его из личного MaxBridge), качать из MAX не нужно."""
         who = message.sender_name or ("Я" if message.outgoing else "Кто-то")
         header = f"<b>{html.escape(who)}</b> · MAX"
         reply_id = 0
@@ -321,6 +331,20 @@ class MirrorMixin:
             rendered = self._render(message, Verdict(), with_attachments=with_attachments)
             rest = rendered.split("\n", 1)[1] if "\n" in rendered else ""
             return f"{header}\n{rest}" if rest else header
+
+        if data is not None:
+            caption = compose(False)
+            if len(caption) > 1024:
+                caption = caption[:1021] + "…"
+            file = BufferedInputFile(data, filename=filename or "file.bin")
+            common: dict[str, Any] = {
+                "chat_id": tg_chat_id, "caption": caption, "parse_mode": "HTML", "reply_parameters": reply,
+            }
+            if filename.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                sent = await self.mirror_bot.send_photo(photo=file, **common)
+            else:
+                sent = await self.mirror_bot.send_document(document=file, **common)
+            return sent.message_id
 
         if (
             message.attachments

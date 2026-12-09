@@ -39,7 +39,9 @@ class TelegramSink(Protocol):
 
     async def deliver(self, message: MaxMessage, verdict: Verdict) -> int | None: ...
 
-    async def deliver_mirror(self, message: MaxMessage, tg_chat_id: int) -> int | None: ...
+    async def deliver_mirror(
+        self, message: MaxMessage, tg_chat_id: int, *, data: bytes | None = None, filename: str = ""
+    ) -> int | None: ...
 
     async def deliver_copy(
         self, message: MaxMessage, data: bytes | None = None, filename: str = ""
@@ -207,7 +209,7 @@ class Router:
         """Текст из зеркальной TG-группы -> в группу MAX (эхо не вернётся)."""
         self._mirror_inflight[chat_id] = self._mirror_inflight.get(chat_id, 0) + 1
         try:
-            message_id = await self.send_to_max(chat_id, text, reply_to=reply_to)
+            message_id = await self.send_to_max(chat_id, text, reply_to=reply_to, mirror_out=False)
             self.remember_mirror_sent(chat_id, message_id)
             await self._sent_to_inbox(chat_id, message_id, text)
             return message_id
@@ -220,7 +222,8 @@ class Router:
         self._mirror_inflight[chat_id] = self._mirror_inflight.get(chat_id, 0) + 1
         try:
             message_id = await self.send_media_to_max(
-                chat_id, data, filename=filename, kind=kind, caption=caption, reply_to=reply_to
+                chat_id, data, filename=filename, kind=kind, caption=caption, reply_to=reply_to,
+                mirror_out=False,
             )
             self.remember_mirror_sent(chat_id, message_id)
             await self._sent_to_inbox(chat_id, message_id, caption, data=data, filename=filename)
@@ -257,6 +260,42 @@ class Router:
             await self.telegram.deliver_copy(copy, data, filename)
         except Exception:  # noqa: BLE001
             log.exception("зеркало: копия отправленного в личный форум не ушла")
+
+    async def _echo_to_mirror(
+        self,
+        chat_id: int,
+        message_id: str,
+        text: str,
+        *,
+        reply_to: str = "",
+        data: bytes | None = None,
+        filename: str = "",
+    ) -> None:
+        """Владелец написал в зеркальную группу MAX из личного MaxBridge ->
+        то же сообщение в связанную TG-группу (от его имени, · MAX)."""
+        mirror = self.storage.mirror_by_max(chat_id)
+        if mirror is None or self.telegram is None or not message_id:
+            return
+        # если MAX всё-таки пришлёт эхо — не задвоим
+        self.remember_mirror_sent(chat_id, message_id)
+        tg_chat_id = int(mirror["tg_chat_id"])
+        copy = MaxMessage(
+            chat_id=chat_id,
+            message_id=str(message_id),
+            text=text,
+            outgoing=True,
+            sender_name=self.transport.my_name() or "Я",
+            chat_title=self.transport.chat_title(chat_id),
+            chat_kind="chat",
+            reply_to=reply_to,
+        )
+        try:
+            tg_id = await self.telegram.deliver_mirror(copy, tg_chat_id, data=data, filename=filename)
+        except Exception:  # noqa: BLE001 - в MAX уже ушло, TG-копия — вторична
+            log.exception("зеркало: не смог продублировать в TG-группу")
+            return
+        if tg_id:
+            self.storage.link_mirror_msg(chat_id, str(message_id), tg_chat_id, tg_id)
 
     def remember_mirror_sent(self, chat_id: int, message_id: str) -> None:
         if not message_id:
@@ -305,9 +344,18 @@ class Router:
             log.exception("автоответ не ушёл")
 
     # ------------------------------------------------------- Telegram -> MAX
-    async def send_to_max(self, chat_id: int, text: str, *, reply_to: str = "") -> str:
-        """Отправляет ответ в MAX и фиксирует его в истории."""
+    async def send_to_max(
+        self, chat_id: int, text: str, *, reply_to: str = "", mirror_out: bool = True
+    ) -> str:
+        """Отправляет ответ в MAX и фиксирует его в истории.
+
+        mirror_out: если чат — зеркальная группа, продублировать в её TG-группу.
+        Эха от своей же сессии MAX не присылает, поэтому без этого то, что
+        владелец пишет в группу из личного MaxBridge, в TG-группу не попадало.
+        """
         message_id = await self.transport.send(chat_id, text, reply_to=reply_to)
+        if mirror_out:
+            await self._echo_to_mirror(chat_id, message_id, text, reply_to=reply_to)
         self.storage.save_message(
             MaxMessage(
                 chat_id=chat_id,
@@ -329,11 +377,16 @@ class Router:
         kind: str = "file",
         caption: str = "",
         reply_to: str = "",
+        mirror_out: bool = True,
     ) -> str:
         """Отправляет файл в MAX и фиксирует его в истории."""
         message_id = await self.transport.send_media(
             chat_id, data, filename=filename, kind=kind, caption=caption, reply_to=reply_to
         )
+        if mirror_out:
+            await self._echo_to_mirror(
+                chat_id, message_id, caption, reply_to=reply_to, data=data, filename=filename
+            )
         self.storage.save_message(
             MaxMessage(
                 chat_id=chat_id,
