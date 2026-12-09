@@ -231,6 +231,10 @@ class Application:
                     account.escalator.run(), name=f"escalation:{account.name}"
                 )
             )
+        if account.router.assistant is not None:
+            tasks.append(
+                asyncio.create_task(account.router.assistant.run(), name=f"assistant:{account.name}")
+            )
         return tasks
 
     async def close(self) -> None:

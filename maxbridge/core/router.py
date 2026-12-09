@@ -67,6 +67,7 @@ class Router:
         self._mirror_sent: set[tuple[int, str]] = set()
         self._tasks: set[asyncio.Task[None]] = set()
         self._mirror_inflight: dict[int, int] = {}
+        self.assistant: Any = None  # AssistantGateway, если включён (ASSISTANT_TAGS)
 
     #: сколько ждать ответа на нашу отправку, прежде чем решить, что «своё»
     #: сообщение в зеркальной группе написано владельцем в приложении MAX
@@ -93,6 +94,12 @@ class Router:
         if not message.outgoing and is_service_message(message):
             log.debug("служебное сообщение в чате %s — не доставляю", message.chat_id)
             return
+
+        if self.assistant is not None and not message.outgoing:
+            # отдельной задачей: скачивание скриншотов не должно задерживать доставку
+            task = asyncio.create_task(self._to_assistant(message))
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
 
         mirror = self.storage.mirror_by_max(message.chat_id)
         if mirror is not None:
@@ -141,6 +148,12 @@ class Router:
                 await self.transport.mark_read(message.chat_id, str(message.message_id))
             except Exception as exc:  # noqa: BLE001
                 log.debug("не смог пометить прочитанным: %s", exc)
+
+    async def _to_assistant(self, message: MaxMessage) -> None:
+        try:
+            await self.assistant.consider(message)
+        except Exception:  # noqa: BLE001 - помощник не должен ронять приём
+            log.exception("помощник: вопрос не принят")
 
     # ------------------------------------------------------- зеркальные группы
     async def _handle_mirror(self, message: MaxMessage, tg_chat_id: int) -> None:

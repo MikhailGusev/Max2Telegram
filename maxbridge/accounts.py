@@ -66,6 +66,10 @@ class Account:
         self.transport: MaxTransport = build_transport(config)
         self.router = Router(config, self.storage, self.transport, ai)
         self.escalator: Escalator | None = None
+        # шлюз помощника (ASSISTANT_TAGS) — вопросы из групп MAX внешнему помощнику
+        from .core.assistant import AssistantGateway
+
+        self.router.assistant = AssistantGateway.from_env(self.router, self.storage, config.db_path.parent)
 
     @property
     def owner_id(self) -> int:
