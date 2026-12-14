@@ -45,7 +45,7 @@ from ..core.licensing import License
 from ..core.rules import Verdict
 from ..core.transcribe import Transcriber
 from ..models import INLINE_KINDS, MaxMessage
-from .mirror import MirrorMixin
+from .mirror import TG_DOWNLOAD_LIMIT, MirrorMixin, file_too_big_text, tg_media_info
 
 log = logging.getLogger("maxbridge.telegram")
 
@@ -1533,26 +1533,19 @@ class TelegramBridge(MirrorMixin):
             await message.reply("Текущий транспорт MAX не умеет отправлять файлы.")
             return
 
-        if message.photo:
-            file_id, filename, kind = message.photo[-1].file_id, "image.jpg", "photo"
-        elif message.video:
-            file_id = message.video.file_id
-            filename, kind = message.video.file_name or "video.mp4", "video"
-        elif message.voice:
-            file_id, filename, kind = message.voice.file_id, "voice.ogg", "file"
-        elif message.audio:
-            file_id = message.audio.file_id
-            filename, kind = message.audio.file_name or "audio.mp3", "file"
-        else:
-            file_id = message.document.file_id
-            filename, kind = message.document.file_name or "file.bin", "file"
-
+        file_id, filename, kind, size = tg_media_info(message)
+        if size > TG_DOWNLOAD_LIMIT:
+            await message.reply("⚠️ " + file_too_big_text(filename, size))
+            return
         try:
             info = await self.bot.get_file(file_id)
             buffer = await self.bot.download_file(info.file_path)
             data = buffer.read()
         except TelegramBadRequest as exc:
-            await message.reply(f"Не смог забрать файл из Telegram: {exc}")
+            if "too big" in str(exc).lower():
+                await message.reply("⚠️ " + file_too_big_text(filename, size))
+            else:
+                await message.reply(f"Не смог забрать файл из Telegram: {exc}")
             return
 
         try:

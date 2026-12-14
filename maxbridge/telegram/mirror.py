@@ -38,6 +38,43 @@ log = logging.getLogger("maxbridge.mirror")
 
 MEDIA_FILTER_KINDS = ("photo", "document", "video", "voice", "audio")
 
+#: сколько обычный Bot API отдаёт боту на скачивание (getFile)
+TG_DOWNLOAD_LIMIT = 20 * 1024 * 1024
+
+
+class FileTooBig(Exception):
+    """Файл больше лимита Bot API на скачивание — бот его не заберёт."""
+
+    def __init__(self, filename: str, size: int) -> None:
+        self.filename, self.size = filename, size
+        super().__init__(file_too_big_text(filename, size))
+
+
+def file_too_big_text(filename: str, size: int) -> str:
+    mb = size / 1024 / 1024
+    return (
+        f"Файл «{filename}» весит {mb:.1f} МБ, а Telegram даёт ботам скачивать "
+        "только до 20 МБ — переложить его в MAX я не могу. Отправь его в MAX "
+        "напрямую или ссылкой (Яндекс.Диск и т.п.)."
+    )
+
+
+def tg_media_info(message: Message) -> tuple[str, str, str, int]:
+    """(file_id, имя, kind для MAX, размер) вложения сообщения Telegram."""
+    if message.photo:
+        p = message.photo[-1]
+        return p.file_id, "image.jpg", "photo", p.file_size or 0
+    if message.video:
+        v = message.video
+        return v.file_id, v.file_name or "video.mp4", "video", v.file_size or 0
+    if message.voice:
+        return message.voice.file_id, "voice.ogg", "file", message.voice.file_size or 0
+    if message.audio:
+        a = message.audio
+        return a.file_id, a.file_name or "audio.mp3", "file", a.file_size or 0
+    d = message.document
+    return d.file_id, d.file_name or "file.bin", "file", d.file_size or 0
+
 
 def _arg(text: str | None) -> str:
     parts = (text or "").split(maxsplit=1)
@@ -293,27 +330,35 @@ class MirrorMixin:
             else:
                 max_id = await account.router.mirror_send(max_chat_id, body, reply_to=reply_to, **who)
         except Exception as exc:  # noqa: BLE001
-            log.exception("зеркало: не ушло в MAX")
-            try:
-                await message.reply(f"⚠️ В MAX не ушло: {exc}")
-            except TelegramBadRequest:
-                pass
+            # в общую группу ошибки НЕ пишем — их видели бы все коллеги;
+            # сообщаем только владельцу, лично
+            if isinstance(exc, FileTooBig):
+                log.info("зеркало: %s", exc)
+                reason = str(exc)
+            else:
+                log.exception("зеркало: не ушло в MAX")
+                reason = f"Ошибка: {exc}"
+            group = html.escape(getattr(message.chat, "title", None) or "группа")
+            what = html.escape((text or "").strip()[:200]) or "(вложение)"
+            await self.notify(
+                account,
+                f"⚠️ <b>Зеркало «{group}»</b>: сообщение от {html.escape(author)} "
+                f"не ушло в MAX.\n<i>{what}</i>\n\n{html.escape(reason)}",
+                parse_mode="HTML",
+            )
             return
         account.storage.link_mirror_msg(max_chat_id, max_id, message.chat.id, message.message_id)
 
     async def _download_tg_media(self, message: Message) -> tuple[bytes, str, str]:
-        if message.photo:
-            file_id, filename, kind = message.photo[-1].file_id, "image.jpg", "photo"
-        elif message.video:
-            file_id, filename, kind = message.video.file_id, message.video.file_name or "video.mp4", "video"
-        elif message.voice:
-            file_id, filename, kind = message.voice.file_id, "voice.ogg", "file"
-        elif message.audio:
-            file_id, filename, kind = message.audio.file_id, message.audio.file_name or "audio.mp3", "file"
-        else:
-            file_id = message.document.file_id
-            filename, kind = message.document.file_name or "file.bin", "file"
-        info = await self.mirror_bot.get_file(file_id)
+        file_id, filename, kind, size = tg_media_info(message)
+        if size > TG_DOWNLOAD_LIMIT:
+            raise FileTooBig(filename, size)
+        try:
+            info = await self.mirror_bot.get_file(file_id)
+        except TelegramBadRequest as exc:
+            if "too big" in str(exc).lower():
+                raise FileTooBig(filename, size) from exc
+            raise
         buffer = await self.mirror_bot.download_file(info.file_path)
         return buffer.read(), filename, kind
 

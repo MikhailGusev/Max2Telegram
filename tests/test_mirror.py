@@ -289,3 +289,29 @@ async def test_inbox_copy_shows_real_author(setup):
     await router.mirror_send(MAX, "Seva Tim (TG)\nНе смог создать группу", author="Seva Tim", bold=8)
     copy = sink.forum[-1]
     assert copy.sender_name == "Seva Tim (TG)" and copy.text == "Не смог создать группу"
+
+
+async def test_mirror_errors_go_to_owner_not_group(tmp_path: Path):
+    """Ошибки зеркала — лично владельцу; в общую группу ничего не пишем."""
+    bridge, account, _ = _bridge(tmp_path)
+    account.storage.add_mirror(TG, MAX, "Коллеги")
+    notes = []
+
+    async def notify(acc, text, **kw):  # noqa: ANN001
+        notes.append(text)
+
+    bridge.notify = notify
+    big = _tg_message("", user_id=222, name="Иван Петров")
+    big.caption = "seminar"
+    big.document = SimpleNamespace(file_id="f", file_name="seminar.pdf", file_size=28_600_000)
+    replies = []
+    big.reply = lambda t: replies.append(t)
+    await bridge._on_mirror_message(big)
+    assert replies == [], "в группу коллег ошибку не пишем"
+    assert len(notes) == 1 and "20 МБ" in notes[0] and "seminar.pdf" in notes[0]
+
+
+def test_file_too_big_text():
+    from maxbridge.telegram.mirror import file_too_big_text
+    t = file_too_big_text("AI.pdf", 30_000_000)
+    assert "28.6 МБ" in t and "20 МБ" in t
