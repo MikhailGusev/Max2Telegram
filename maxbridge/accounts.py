@@ -58,8 +58,19 @@ OVERRIDABLE = {
 class Account:
     """Один аккаунт MAX со всем своим хозяйством."""
 
-    def __init__(self, name: str, config: Config, ai: AiAssistant) -> None:
+    def __init__(
+        self,
+        name: str,
+        config: Config,
+        ai: AiAssistant,
+        *,
+        is_client: bool = False,
+        assistant: bool = True,
+    ) -> None:
+        """is_client — чужой человек, подключившийся по QR: его сбой не роняет
+        сервис, и общие каналы владельца (помощник, эскалация) ему не достаются."""
         self.name = name
+        self.is_client = is_client
         self.config = config
         self.ai = ai
         self.storage = Storage(config.db_path)
@@ -69,7 +80,12 @@ class Account:
         # шлюз помощника (ASSISTANT_TAGS) — вопросы из групп MAX внешнему помощнику
         from .core.assistant import AssistantGateway
 
-        self.router.assistant = AssistantGateway.from_env(self.router, self.storage, config.db_path.parent)
+        # помощник общий и принадлежит владельцу сервера: переписку других людей
+        # ему не отдаём
+        if assistant and not is_client:
+            self.router.assistant = AssistantGateway.from_env(
+                self.router, self.storage, config.db_path.parent
+            )
 
     @property
     def owner_id(self) -> int:
@@ -117,9 +133,17 @@ class AccountRegistry:
         if account.forum_chat_id:
             self._by_forum[account.forum_chat_id] = account
 
+    def remove(self, account: Account) -> None:
+        """Убирает аккаунт из рантайма (клиент отключился или сломался)."""
+        if account in self.accounts:
+            self.accounts.remove(account)
+        if self._by_forum.get(account.forum_chat_id) is account:
+            del self._by_forum[account.forum_chat_id]
+
     def rebind(self, account: Account, chat_id: int) -> None:
         """Перепривязка группы командой /bind."""
-        self._by_forum.pop(account.forum_chat_id, None)
+        if self._by_forum.get(account.forum_chat_id) is account:
+            del self._by_forum[account.forum_chat_id]
         account.config.forum_chat_id = chat_id
         self._by_forum[chat_id] = account
 
@@ -193,7 +217,8 @@ def build_accounts(base: Config, ai: AiAssistant, license_: License) -> AccountR
             log.error("аккаунт «%s» описан дважды — второй пропускаю", name)
             continue
         seen.add(name)
-        accounts.append(Account(name, account_config(base, spec, name), ai))
+        cfg = account_config(base, spec, name)
+        accounts.append(Account(name, cfg, ai, assistant=cfg.owner_id == base.owner_id))
 
     if not accounts:
         return AccountRegistry([Account("default", base, ai)])

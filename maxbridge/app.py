@@ -9,7 +9,7 @@ from typing import Any
 
 from .accounts import Account, AccountRegistry, build_accounts
 from .channels import build_billing, build_channels, build_inbound
-from .clients import CLIENTS_FILE, ClientStore, client_name
+from .clients import CLIENTS_FILE, STATUS_DISABLED, ClientStore, client_name
 from .config import Config, load_config
 from .core.ai import AiAssistant
 from .core.digest import digest_scheduler
@@ -19,6 +19,7 @@ from .core.protocol_watch import protocol_watcher
 from .core.licensing import load_license
 from .core.transcribe import Transcriber
 from .logging_setup import setup_logging
+from .maxproto import MaxAuthError
 from .telegram import TelegramBridge
 
 log = logging.getLogger("maxbridge.app")
@@ -58,6 +59,8 @@ class Application:
         # клиентских аккаунтов на лету (после онбординга по QR)
         self._tasks: set[asyncio.Task[None]] | None = None
         self._wake = asyncio.Event()
+        #: задачи клиентских аккаунтов: их сбой не должен ронять сервис
+        self._client_tasks: dict[asyncio.Task[None], Account] = {}
 
         # SaaS-клиенты, прошедшие онбординг: поднимаем их сохранённые аккаунты
         self.clients = ClientStore(config.db_path.parent / CLIENTS_FILE)
@@ -98,9 +101,10 @@ class Application:
             db_path=data_dir / f"{name}.db",
             session_file=str(data_dir / f"{name}_session.json"),
         )
-        account = Account(name, cfg, self.ai)
+        # эскалацию не подключаем: её каналы (SMS, WhatsApp) настроены на номер
+        # владельца сервера — туда ушли бы чужие сообщения
+        account = Account(name, cfg, self.ai, is_client=True)
         account.router.attach_billing(self.billing)
-        account.attach_escalator(self._build_escalator(account))
         return account
 
     def spin_up_client(self, tg_user_id: int, *, launch: bool = True) -> Account:
@@ -179,7 +183,8 @@ class Application:
     async def _supervise(self) -> None:
         """Держит приложение живым, пока задачи работают.
 
-        Роняем всё только если задача упала с ИСКЛЮЧЕНИЕМ. Штатно завершившуюся
+        Сбой аккаунта клиента (например, он завершил сеанс в MAX) останавливает
+        только этого клиента. По аккаунтам владельца роняем всё, но только если задача упала с ИСКЛЮЧЕНИЕМ. Штатно завершившуюся
         задачу (например, выключенную эскалацию, которая сразу возвращается)
         просто убираем из набора и живём дальше — иначе один такой возврат ронял
         бы весь сервис в цикл рестартов. `_wake` будит цикл, когда клиент прошёл
@@ -199,10 +204,37 @@ class Application:
                 if task is waker:
                     continue
                 self._tasks.discard(task)
-                exc = task.exception()
-                if exc is not None:
+                client = self._client_tasks.pop(task, None)
+                # отменённые задачи — хвосты уже остановленного клиента
+                exc = None if task.cancelled() else task.exception()
+                if exc is None:
+                    continue
+                if client is None:
                     raise exc
+                await self._stop_client(client, exc)
             # continue: подхватываем добавленные на лету задачи и ждём дальше
+
+    async def _stop_client(self, account: Account, exc: BaseException) -> None:
+        """Останавливает одного клиента после сбоя, остальных не трогает."""
+        if account not in self.accounts.accounts:
+            return  # уже остановлен из-за другой своей задачи
+        log.error("клиент «%s» остановлен: %s", account.name, exc, exc_info=exc)
+        tasks = [t for t, acc in self._client_tasks.items() if acc is account]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self.accounts.remove(account)
+
+        text = "⚠️ Мост с твоим MAX остановился из-за ошибки. Владелец сервера увидит её в журнале."
+        if isinstance(exc, MaxAuthError):
+            # сессии больше нет: после рестарта не поднимаем, ждём нового входа
+            self.clients.set_status(account.owner_id, STATUS_DISABLED)
+            text = "⚠️ MAX завершил сеанс, мост остановлен. Подключиться заново: /start"
+        await self.telegram.notify(account, text)
+        try:
+            await account.close()
+        except Exception:  # noqa: BLE001 - аккаунт уже снят, сервис важнее
+            log.exception("клиент «%s»: не закрылся чисто", account.name)
 
     def _account_tasks(self, account: Account) -> list[asyncio.Task[None]]:
         async def notify(text: str) -> None:
@@ -235,6 +267,8 @@ class Application:
             tasks.append(
                 asyncio.create_task(account.router.assistant.run(), name=f"assistant:{account.name}")
             )
+        if account.is_client:
+            self._client_tasks.update(dict.fromkeys(tasks, account))
         return tasks
 
     async def close(self) -> None:

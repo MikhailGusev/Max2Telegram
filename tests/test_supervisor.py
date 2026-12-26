@@ -22,6 +22,7 @@ def bare_app() -> Application:
     app = Application.__new__(Application)
     app._wake = asyncio.Event()
     app._tasks = set()
+    app._client_tasks = {}
     return app
 
 

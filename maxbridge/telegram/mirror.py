@@ -312,7 +312,8 @@ class MirrorMixin:
         if not text and not has_media:
             return  # служебное: вступил, вышел, закрепил…
 
-        is_owner = bool(message.from_user and self.accounts.is_owner(message.from_user.id))
+        # без подписи — только владелец ЭТОГО зеркала: пишем с его аккаунта MAX
+        is_owner = bool(message.from_user and message.from_user.id == account.owner_id)
         author = tg_author(message)
         body = max_text_from_tg(author, text, is_owner=is_owner)
         who = {} if is_owner else {"author": author, "bold": author_bold(author, is_owner=False)}

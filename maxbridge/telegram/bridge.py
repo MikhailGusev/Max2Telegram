@@ -832,9 +832,29 @@ class TelegramBridge(MirrorMixin):
         )
         dp.callback_query.register(self._on_callback)
 
+    def _may_act(self, user_id: int, chat: Any) -> bool:
+        """Вправе ли человек управлять мостом в этом чате.
+
+        На сервере могут быть аккаунты разных людей, поэтому «владелец хоть
+        какого-нибудь аккаунта» мало: группа, привязанная к аккаунту (форум или
+        зеркало), слушается только своего владельца.
+        """
+        if chat is not None and chat.type != "private":
+            account = self.accounts.by_forum(chat.id)
+            if account is None:
+                mirror = self._mirror_of(chat.id)
+                account = mirror[0] if mirror is not None else None
+            if account is not None:
+                return account.owner_id == user_id
+        return self.accounts.is_owner(user_id)
+
     async def _guard(self, event: Message | CallbackQuery) -> bool:
         user = event.from_user
-        if user is not None and self.accounts.is_owner(user.id):
+        # у кнопки чат лежит в сообщении, под которым она нажата
+        chat = getattr(event, "chat", None) or getattr(
+            getattr(event, "message", None), "chat", None
+        )
+        if user is not None and self._may_act(user.id, chat):
             return True
         if isinstance(event, CallbackQuery):
             await event.answer("Этот мост чужой", show_alert=True)
@@ -1046,7 +1066,8 @@ class TelegramBridge(MirrorMixin):
         owned = self.accounts.owned_by(message.from_user.id)
         argument = _command_arg(message.text)
         if argument:
-            account = self.accounts.by_name(argument)
+            # только среди своих: иначе чужой аккаунт можно увести в свою группу
+            account = next((a for a in owned if a.name.lower() == argument.strip().lower()), None)
             if account is None:
                 await message.answer(f"Аккаунта «{argument}» нет. Есть: " + ", ".join(
                     acc.name for acc in owned
